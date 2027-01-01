@@ -427,7 +427,16 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
 
     @app.post("/api/v1/projects/{project_id}/reconstructions", status_code=202, dependencies=[Depends(guard_write)])
     def start_reconstruction(project_id: str, body: ReconstructionRequest) -> AsyncJobAccepted:
-        if body.mode == "orthographic_hull":
+        if body.mode == "auto":
+            if not body.photo_asset_ids:
+                raise _error(422, "INVALID_INPUT", "Upload at least one reference photo.")
+            if not find_blender_binary()[0]:
+                raise _error(503, "ENGINE_UNAVAILABLE", "Blender is required for model export.")
+            with db.transaction() as conn:
+                for asset_id in body.photo_asset_ids:
+                    if not conn.execute("SELECT 1 FROM assets WHERE id=? AND project_id=? AND kind='photo'", (asset_id, project_id)).fetchone():
+                        raise _error(422, "INVALID_INPUT", "All references must be photos from the current project.")
+        if body.mode == "orthographic_hull" or (body.mode == "auto" and body.orthographic_views):
             views = body.orthographic_views
             if set(views) != {"front", "right", "top"} or len(set(views.values())) != 3:
                 raise _error(422, "INVALID_INPUT", "Choose three distinct orthographic front, right and top views.")
@@ -437,7 +446,7 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
                 for asset_id in views.values():
                     if not conn.execute("SELECT 1 FROM assets WHERE id=? AND project_id=? AND kind='photo'", (asset_id, project_id)).fetchone():
                         raise _error(422, "INVALID_INPUT", "All orthographic views must be photo assets from the current project.")
-        if body.mode in ("photogrammetry", "multi_view_ai", "auto", "hybrid"):
+        if body.mode in ("photogrammetry", "multi_view_ai", "hybrid"):
             raise _error(
                 503,
                 "ENGINE_UNAVAILABLE",

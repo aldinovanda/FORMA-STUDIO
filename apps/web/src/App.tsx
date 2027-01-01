@@ -3,7 +3,7 @@ import { api, CapabilitiesResponse, EngineSettings, ensureSession, JobRecord, Pr
 import { ModelViewer } from "./viewer/ModelViewer";
 
 type Tab = "dashboard" | "capture" | "reconstruct" | "model" | "studio" | "mockup" | "engines";
-type Preset = "triposr_ai" | "orthographic_hull" | "photo_fit" | "bottle" | "box" | "can" | "jar" | "tube" | "custom";
+type Preset = "auto" | "triposr_ai" | "orthographic_hull" | "photo_fit" | "bottle" | "box" | "can" | "jar" | "tube" | "custom";
 
 function hexToSrgb(hex: string): [number, number, number, number] {
   const clean = hex.replace("#", "");
@@ -39,6 +39,9 @@ interface RevisionQc {
   cycles_baked?: boolean;
   reference_qa?: ReferenceQa;
   reference_asset_ids_used?: string[];
+  source_glb_asset_id?: string;
+  automatic_analysis?: { route: { mode: string; reason: string; requires_review?: boolean }; vision: { status: string; object_description?: string; geometry_notes?: string; material_hint?: string; uncertainty?: string; reason?: string }; references: Array<{asset_id: string}>; excluded: Array<{asset_id: string; reason: string}> };
+  adaptive_refinement?: Array<{object: string; status: string; passes?: number; protected_vertices?: number; reason?: string}>;
   reconstruction_notes?: string[];
   scale_source?: string;
   geometry_metrics?: { vertex_count?: number; face_count?: number; non_manifold_edges?: number; boundary_edges?: number; degenerate_faces?: number; bbox_mm?: { width_mm: number; depth_mm: number; height_mm: number } };
@@ -93,7 +96,8 @@ export function App() {
   }, [busyLabel]);
 
   // Parametric controls
-  const [preset, setPreset] = useState<Preset>("triposr_ai");
+  const [preset, setPreset] = useState<Preset>("auto");
+  const [autoOpenBlender, setAutoOpenBlender] = useState(true);
   const [customShape, setCustomShape] = useState<"lathe" | "box">("lathe");
   const [includeCap, setIncludeCap] = useState(true);
   const [depthScale, setDepthScale] = useState("0.30");
@@ -183,13 +187,14 @@ export function App() {
   const primaryId = photos.some((p) => p.id === primaryPhotoId)
     ? primaryPhotoId
     : photos.find((p) => p.relpath.includes("/split-"))?.id ?? photos[0]?.id ?? "";
-  const isFreeform = preset === "triposr_ai" || preset === "orthographic_hull";
+  const isFreeform = preset === "auto" || preset === "triposr_ai" || preset === "orthographic_hull";
   const validHullViews = Object.values(hullViews).every((id) => photos.some((p) => p.id === id))
     && new Set(Object.values(hullViews)).size === 3 && hullConfirmed;
   const canGenerate = !busyLabel
     && (preset !== "orthographic_hull" || validHullViews)
-    && ((preset !== "triposr_ai" && preset !== "photo_fit") || Boolean(primaryId));
+    && ((preset !== "triposr_ai" && preset !== "photo_fit" && preset !== "auto") || Boolean(primaryId));
   useEffect(() => {
+    setPreset("auto");
     setPrimaryPhotoId("");
     setHullViews({ front: "", right: "", top: "" });
     setHullConfirmed(false);
@@ -273,12 +278,13 @@ export function App() {
       if (preset === "orthographic_hull" && !validHullViews) throw new Error("Select and confirm three distinct orthographic views.");
       if ((preset === "triposr_ai" || preset === "photo_fit") && !primaryId) throw new Error("Select a reference photo.");
       if (isFreeform && useMeasurement && (!Number.isFinite(anchorValue) || anchorValue <= 5 || anchorValue > 1000)) throw new Error("Enter a measured dimension above 5 and at most 1000 mm.");
-      setBusyLabel(preset === "triposr_ai" ? "Running local TripoSR..." : preset === "orthographic_hull" ? "Fusing three silhouettes in Blender..." : "Building 3D model in Blender...");
+      if (preset === "auto" && photos.length === 0) throw new Error("Upload reference images first.");
+      setBusyLabel(preset === "auto" ? "Creating 3D model automatically..." : preset === "triposr_ai" ? "Running local TripoSR..." : preset === "orthographic_hull" ? "Fusing three silhouettes in Blender..." : "Building 3D model in Blender...");
       const artwork = artworks[0];
       const accepted = await api.startReconstruction(activeProject.id, {
-        mode: preset === "triposr_ai" ? "single_image_ai" : preset === "orthographic_hull" ? "orthographic_hull" : "parametric",
-        photo_asset_ids: preset === "orthographic_hull" ? Object.values(hullViews) : (preset === "triposr_ai" || preset === "photo_fit") ? [primaryId] : photos.slice(0, 12).map((p) => p.id),
-        orthographic_views: preset === "orthographic_hull" ? hullViews : {},
+        mode: preset === "auto" ? "auto" : preset === "triposr_ai" ? "single_image_ai" : preset === "orthographic_hull" ? "orthographic_hull" : "parametric",
+        photo_asset_ids: preset === "auto" ? [...new Set([...(validHullViews ? Object.values(hullViews) : []), ...photos.map((p) => p.id)])].slice(0, 12) : preset === "orthographic_hull" ? Object.values(hullViews) : (preset === "triposr_ai" || preset === "photo_fit") ? [primaryId] : photos.slice(0, 12).map((p) => p.id),
+        orthographic_views: preset === "orthographic_hull" || (preset === "auto" && validHullViews) ? hullViews : {},
         quality: hullQuality,
         object_category: isFreeform ? "unknown" : preset,
         scale_anchor: isFreeform ? (useMeasurement ? { dimension: anchorDimension, value_mm: anchorValue } : null) : { dimension: "height", value_mm: heightMm },
@@ -761,31 +767,19 @@ export function App() {
 
                   {photos.length > 0 && (
                     <div className="reference-picker" style={{ marginTop: 16 }}>
-                      <strong>Quick reconstruction</strong>
-                      <label>Method
-                        <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
-                          <option value="triposr_ai">Single-image AI · TripoSR</option>
-                          <option value="orthographic_hull">Three-view silhouette hull</option>
-                          <option value="photo_fit">Single silhouette · approximate photo fit</option>
-                          <option value="bottle">Bottle</option>
-                          <option value="box">Box</option>
-                          <option value="can">Can</option>
-                          <option value="jar">Jar</option>
-                          <option value="tube">Tube</option>
-                          <option value="custom">Custom Packaging</option>
+                      <div className="between"><strong>Create 3D Model</strong><span className="tier-tag">Local processing</span></div>
+                      <p className="engine-meta">{preset === "auto" ? "Automatic: analyze references, choose an available local engine, refine geometry and save an editable model." : "Advanced method selected: " + preset + ". Change in Reconstruction settings."}</p>
+                      {preset !== "auto" && <button className="secondary" onClick={() => setPreset("auto")}>Switch to Automatic</button>}
+                      <label>Quality
+                        <select value={hullQuality} onChange={(e) => setHullQuality(e.target.value as "fast" | "balanced" | "high")}>
+                          <option value="fast">Draft — quick mesh</option>
+                          <option value="balanced">Standard — balanced</option>
+                          <option value="high">High — more detail and refinement</option>
                         </select>
                       </label>
-                      {(preset === "triposr_ai" || preset === "photo_fit") && (
-                        <div className="reference-options">
-                          {photos.map((photo, i) => (
-                            <button type="button" key={photo.id} className={`reference-option ${primaryId === photo.id ? "selected" : ""}`} onClick={() => setPrimaryPhotoId(photo.id)} aria-pressed={primaryId === photo.id}>
-                              <img src={`/api/v1/assets/${photo.id}/content`} alt={`Reference ${i + 1}`} loading="lazy" />
-                              <span>View {i + 1}{photo.relpath.includes("/split-") ? " · split" : ""}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                      <p className="engine-meta">{preset === "orthographic_hull" ? (validHullViews ? "Three views confirmed. Ready to build the approximate outer envelope." : "Confirm front, right and top views in Reconstruction settings before generating.") : preset === "triposr_ai" || preset === "photo_fit" ? "The selected photo is used to generate the mesh. Other photos are not fused in this mode." : "This method builds a procedural model using the dimensions in Reconstruction settings."} The generated editable mesh will open in Blender; references-only is a separate manual modeling option.</p>
+                      <label className="checkline"><input type="checkbox" checked={autoOpenBlender} onChange={(e) => setAutoOpenBlender(e.target.checked)} /> Automatically open the finished 3D model in Blender</label>
+                      {photos.length > 12 && <p className="engine-note">Automatic mode evaluates up to 12 references per job (most recent first, confirmed views prioritized). Remaining photos stay in the project.</p>}
+                      <p className="engine-meta">Unconfirmed multiple photos are analyzed locally; neural geometry currently uses one selected image. Confirm orthographic front/right/top in advanced settings to use three-view geometry fusion.</p>
                     </div>
                   )}
 
@@ -808,16 +802,16 @@ export function App() {
                       <button
                         className="primary"
                         disabled={!canGenerate || photos.length === 0}
-                        onClick={() => void handleGenerateModel(true)}
+                        onClick={() => void handleGenerateModel(autoOpenBlender)}
                       >
-                        Generate 3D &amp; Open in Blender
+                        {autoOpenBlender ? "Generate 3D & Open in Blender" : "Generate 3D Model"}
                       </button>
                       <button
                         className="secondary"
                         disabled={Boolean(busyLabel)}
                         onClick={() => setTab("reconstruct")}
                       >
-                        Reconstruction settings →
+                        Advanced settings →
                       </button>
                       <button
                         className="secondary"
@@ -884,6 +878,7 @@ export function App() {
                         value={preset}
                         onChange={(e) => setPreset(e.target.value as Preset)}
                       >
+                        <option value="auto">Automatic — choose available local strategy</option>
                         <option value="triposr_ai">Single-image AI · TripoSR</option>
                         <option value="orthographic_hull">Three-view silhouette hull · experimental</option>
                         <option value="photo_fit">Single silhouette · approximate photo fit</option>
@@ -910,9 +905,9 @@ export function App() {
                         {photos.length === 0 && <p className="engine-meta">Upload a reference image first.</p>}
                       </div>
                     )}
-                    {preset === "orthographic_hull" && (
+                    {(preset === "orthographic_hull" || preset === "auto") && (
                       <div className="reference-picker">
-                        <strong>Confirm three orthographic views</strong>
+                        <strong>{preset === "auto" ? "Optional: confirm orthographic views" : "Confirm three orthographic views"}</strong>
                         <p className="engine-meta">Use uncropped front, right and top views of the same object. Top must have the front edge at the bottom. This mode estimates the outer envelope, not interior or hidden details; texture is not reconstructed.</p>
                         <div className="grid-3">
                           {(["front", "right", "top"] as const).map((role) => (
@@ -1225,6 +1220,21 @@ export function App() {
                   <div><span>Scale source</span><strong>{activeRevQc.scale_source ?? "Unverified"}</strong></div>
                   <div><span>Degenerate faces</span><strong>{activeRevQc.geometry_metrics?.degenerate_faces ?? "—"}</strong></div>
                 </div>
+                {activeRevQc.automatic_analysis && (
+                  <div className="reference-picker">
+                    <strong>Automatic strategy · {activeRevQc.automatic_analysis.route.mode}</strong>
+                    <p>{activeRevQc.automatic_analysis.route.reason}</p>
+                    <p className="engine-meta">{activeRevQc.automatic_analysis.references.length} references evaluated · {activeRevQc.automatic_analysis.excluded.length} sheet originals excluded · Local vision: {activeRevQc.automatic_analysis.vision.status}</p>
+                    {activeRevQc.automatic_analysis.vision.object_description && <p>{activeRevQc.automatic_analysis.vision.object_description}</p>}
+                    {activeRevQc.automatic_analysis.vision.geometry_notes && <p className="engine-meta">{activeRevQc.automatic_analysis.vision.geometry_notes}</p>}
+                    {activeRevQc.automatic_analysis.vision.material_hint && <p className="engine-meta">Material estimate (unverified): {activeRevQc.automatic_analysis.vision.material_hint}</p>}
+                    {activeRevQc.automatic_analysis.vision.uncertainty && <p className="engine-meta">{activeRevQc.automatic_analysis.vision.uncertainty}</p>}
+                    {activeRevQc.automatic_analysis.route.requires_review && <p className="engine-note">Foreground mask needs review.</p>}
+                    {activeRevQc.automatic_analysis.vision.reason && <p className="engine-meta">{activeRevQc.automatic_analysis.vision.reason}</p>}
+                  </div>
+                )}
+                {activeRevQc.adaptive_refinement?.map((r, i) => <p key={i} className="engine-meta">{r.object}: refinement {r.status} · {r.passes ?? 0} passes · {r.protected_vertices ?? 0} protected vertices {r.reason ?? ""}</p>)}
+                {activeRevQc.source_glb_asset_id && <a className="link-btn" href={`/api/v1/assets/${activeRevQc.source_glb_asset_id}/content`}>Download original unrefined mesh</a>}
                 {activeRevQc.reconstruction_notes?.map((note) => <p key={note} className="engine-meta">{note}</p>)}
                 {activeRevQc.geometry_metrics?.bbox_mm && <p className="engine-meta">Workspace bounds (W × D × H): {activeRevQc.geometry_metrics.bbox_mm.width_mm} × {activeRevQc.geometry_metrics.bbox_mm.depth_mm} × {activeRevQc.geometry_metrics.bbox_mm.height_mm} mm. Relative scale is not a physical measurement.</p>}
               </section>
@@ -1699,7 +1709,7 @@ export function App() {
             <div className="spinner" aria-hidden="true" />
             <h3 className="loading-title">{busyLabel}</h3>
             <p className="loading-sub">
-              {activeJob?.progress?.message || "Processing locally on Apple Silicon (Blender / Offline Engine)..."}
+              {activeJob?.progress?.message || "Processing locally with the selected offline engine..."}
             </p>
             <div className="loading-meta">
               {activeJob ? `Stage: ${activeJob.progress?.stage || activeJob.state} · ` : ""}

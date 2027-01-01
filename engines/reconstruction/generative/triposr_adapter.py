@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import subprocess
 import os
+import signal
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -92,7 +94,7 @@ def _prepare_triposr_input(image_path: Path, out_png: Path) -> Path:
     return out_png
 
 
-def run_triposr_image_to_mesh(image_path: Path, output_dir: Path) -> Path:
+def run_triposr_image_to_mesh(image_path: Path, output_dir: Path, quality: str = "balanced", canceled: Callable[[], bool] = lambda: False) -> Path:
     """Run TripoSR completely offline (tries Apple Silicon MPS first, falls back to CPU)."""
     status = probe_triposr()
     if status["availability"] != "ready":
@@ -114,20 +116,38 @@ def run_triposr_image_to_mesh(image_path: Path, output_dir: Path) -> Path:
             str(TRIPOSR_WEIGHTS_DIR),
             "--no-remove-bg",
             "--mc-resolution",
-            "256",
+            str({"fast": 128, "balanced": 256, "high": 320}.get(quality, 256)),
             "--output-dir",
             str(output_dir),
             "--model-save-format",
             "glb",
         ]
         env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"}
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=300, env=env)
-        except subprocess.TimeoutExpired:
-            last_err = f"{device} inference timed out"
-            continue
         glb = output_dir / "0" / "mesh.glb"
-        if proc.returncode == 0 and glb.is_file():
-            return glb
-        last_err = (proc.stderr or proc.stdout)[-600:]
+        glb.unlink(missing_ok=True)
+        if canceled():
+            raise InterruptedError("JOB_CANCELED")
+        with (output_dir / f"{device}.log").open("w+") as log:
+            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, text=True, env=env, start_new_session=True)
+            deadline = time.monotonic() + 300
+            try:
+                while proc.poll() is None:
+                    if canceled():
+                        raise InterruptedError("JOB_CANCELED")
+                    if time.monotonic() >= deadline:
+                        last_err = f"{device} inference timed out"
+                        break
+                    time.sleep(0.25)
+            finally:
+                if proc.poll() is None:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    proc.wait()
+            if proc.returncode == 0 and glb.is_file():
+                return glb
+            log.seek(0, os.SEEK_END)
+            log.seek(max(0, log.tell() - 1000))
+            last_err = log.read()[-600:] or last_err
     raise RuntimeError(f"TripoSR failed: {last_err}")

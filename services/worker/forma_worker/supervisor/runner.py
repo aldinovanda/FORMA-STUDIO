@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from engines.psd.validator.validate_psd import build_layered_psd_mockup
-from engines.reconstruction.generative.triposr_adapter import run_triposr_image_to_mesh
+from engines.reconstruction.generative.triposr_adapter import run_triposr_image_to_mesh, probe_triposr
+from engines.reconstruction.auto_router import choose_route
+from engines.ai.llama_adapter.reference_vision import analyze_references_local
 from engines.vision.quality.qc import analyze_photo, evaluate_reference_qa, extract_photo_silhouette_profile
 from engines.reconstruction.visual_hull import build_visual_hull
 from forma.auth.security import safe_resolve_within
@@ -202,6 +204,8 @@ class JobSupervisor:
                     code = "INVALID_INPUT"
                 elif "PHOTO_QC_FAILED" in msg:
                     code = "PHOTO_QC_FAILED"
+                elif "ENGINE_UNAVAILABLE" in msg:
+                    code = "ENGINE_UNAVAILABLE"
                 self._update_job(
                     job_id,
                     "failed",
@@ -389,6 +393,46 @@ class JobSupervisor:
         reference_ids_used: list[str] = []
         reconstruction_notes: list[str] = []
         mode = payload.get("mode", "parametric")
+        auto_report = None
+        raw_glb = None
+        if mode == "auto":
+            refs = []
+            excluded = []
+            selected_ids = list(dict.fromkeys(payload.get("photo_asset_ids") or []))
+            with self.db.transaction() as conn:
+                rows = [dict(row) for row in conn.execute(
+                    "SELECT id, relpath, provenance_json FROM assets WHERE project_id=? AND kind='photo'",
+                    (project_id,),
+                ).fetchall()]
+            lookup = {row["id"]: row for row in rows}
+            if not selected_ids or any(asset_id not in lookup for asset_id in selected_ids):
+                raise ValueError("INVALID_INPUT: references must be photos in this project.")
+            confirmed = payload.get("orthographic_views") or {}
+            # Candidate crops replace the whole sheet only if they are included in
+            # this request. Manual mode can still use the immutable original.
+            split_parents = {
+                json.loads(lookup[aid]["provenance_json"] or "{}").get("split_from_asset_id")
+                for aid in selected_ids
+            }
+            for idx, asset_id in enumerate(selected_ids):
+                if job_id in self._cancel_flags:
+                    raise InterruptedError("JOB_CANCELED")
+                if asset_id in split_parents and asset_id not in confirmed.values():
+                    excluded.append({"asset_id": asset_id, "reason": "Candidate contact sheet; split views evaluated instead."})
+                    continue
+                path = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{lookup[asset_id]['relpath']}")
+                photo_qc = analyze_photo(path)
+                refs.append({"asset_id": asset_id, "path": path, "qc": photo_qc})
+                self._update_job(job_id, "running", progress={"stage": "reference_analysis", "message": f"Analyzing reference {idx+1}/{len(selected_ids)}", "completed_units": idx+1, "total_units": len(selected_ids)})
+            self._update_job(job_id, "running", progress={"stage": "local_vision", "message": "Evaluating reference views with the local vision model (if available)"})
+            vision = analyze_references_local([(r["asset_id"], r["path"]) for r in refs], lambda: job_id in self._cancel_flags) if refs and not confirmed else {"status": "skipped", "reason": "Using user-confirmed orthographic views."}
+            if job_id in self._cancel_flags:
+                raise InterruptedError("JOB_CANCELED")
+            route = choose_route(refs, confirmed, probe_triposr()["availability"] == "ready", vision)
+            mode = route["mode"]
+            payload["photo_asset_ids"] = route["geometry_ids"]
+            auto_report = {"route": route, "vision": vision, "references": [{"asset_id": r["asset_id"], "qc": r["qc"]} for r in refs], "excluded": excluded}
+            self._update_job(job_id, "running", progress={"stage": "route_selected", "message": route["reason"]})
         if mode == "orthographic_hull":
             views = payload.get("orthographic_views") or {}
             if set(views) != {"front", "right", "top"} or len(set(views.values())) != 3:
@@ -445,18 +489,24 @@ class JobSupervisor:
             photo_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{prow['relpath']}")
 
             self.emit_event(job_id, "job.progress", {"job_id": job_id, "stage": "triposr_ai_3d", "message": "Running local offline TripoSR neural 3D reconstruction"})
-            raw_glb = run_triposr_image_to_mesh(photo_fp, staging / "triposr")
+            self._update_job(job_id, "running", progress={"stage": "triposr_ai_3d", "message": "Generating actual geometry with offline TripoSR"})
+            raw_glb = run_triposr_image_to_mesh(photo_fp, staging / "triposr", quality=payload.get("quality", "balanced"), canceled=lambda: job_id in self._cancel_flags)
+            if job_id in self._cancel_flags:
+                raise InterruptedError("JOB_CANCELED")
 
             self.emit_event(job_id, "job.progress", {"job_id": job_id, "stage": "blender_normalize", "message": "Importing TripoSR mesh into Blender & rendering preview"})
             blender_spec = {
                 "action": "import_glb_and_render",
                 "import_glb_path": str(raw_glb),
+                "adaptive_refinement": auto_report is not None,
+                "quality": payload.get("quality", "balanced"),
                 "subsurf_level": parametric.get("subsurf_level", 2),
                 "topology_mode": parametric.get("topology_mode", "clean_quad"),
                 "scale_anchor": anchor,
                 "material": parametric.get("material", {}),
                 "studio": {"preset": "studio_softbox", "camera_angle": "three_quarter", "resolution": [512, 512]},
             }
+            self._update_job(job_id, "running", progress={"stage": "blender_refinement", "message": "Inspecting and refining mesh, exporting BLEND and GLB"})
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
             engine_used = "ai.image_to_3d.triposr"
         else:
@@ -506,6 +556,13 @@ class JobSupervisor:
             }
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
             engine_used = "blender.headless"
+        if job_id in self._cancel_flags:
+            raise InterruptedError("JOB_CANCELED")
+        if auto_report is not None:
+            res["automatic_analysis"] = auto_report
+            reconstruction_notes.append(auto_report["route"]["reason"])
+            if auto_report["vision"]["status"] == "unavailable":
+                reconstruction_notes.append("Local vision unavailable; used deterministic photo QC.")
         res["reference_asset_ids_used"] = reference_ids_used
         res["reconstruction_notes"] = reconstruction_notes
         res["scale_source"] = parametric.get("scale_source", "estimated")
@@ -515,6 +572,13 @@ class JobSupervisor:
 
         rev_id = str(uuid.uuid4())
         rev_prefix = f"models/rev-{rev_id[:8]}"
+        if raw_glb is not None:
+            res["source_glb_asset_id"] = self._register_asset(
+                project_id=project_id, kind="glb", relpath=f"{rev_prefix}/source.glb",
+                src_path=raw_glb, mime="model/gltf-binary",
+                provenance={"engine": engine_used, "stage": "unrefined"},
+                job_id=job_id, role="source_glb",
+            )
         blend_asset_id = self._register_asset(
             project_id=project_id,
             kind="blend",
@@ -535,6 +599,7 @@ class JobSupervisor:
             job_id=job_id,
             role="preview_glb",
         )
+        self._update_job(job_id, "running", progress={"stage": "quality_review", "message": "Checking geometry and preview"})
         if "beauty_png" in res["artifacts"]:
             self._register_asset(
                 project_id=project_id,

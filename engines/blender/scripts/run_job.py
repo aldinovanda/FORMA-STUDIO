@@ -669,6 +669,59 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
     }
 
 
+def constrained_refinement(obj: bpy.types.Object, quality: str) -> dict[str, Any]:
+    """Bounded local smoothing; protect open boundaries and sharp dihedral edges.
+    Reject candidate if bounds drift or topology degenerates. Not reference-aligned QA.
+    """
+    mesh = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.verts.ensure_lookup_table()
+    bm.normal_update()
+    before = [v.co.copy() for v in bm.verts]
+    if not before:
+        bm.free()
+        return {"status": "skipped", "reason": "empty mesh"}
+    extent = max((max(v[i] for v in before) - min(v[i] for v in before)) for i in range(3))
+    if extent <= 1e-9 or len(before) > 400_000:
+        bm.free()
+        return {"status": "skipped", "reason": "degenerate extent or vertex budget"}
+    protected = set()
+    for edge in bm.edges:
+        if not edge.is_manifold or edge.calc_face_angle(0.0) > math.radians(40):
+            protected.update(edge.verts)
+    movable = [v for v in bm.verts if v not in protected and len(v.link_edges) >= 3]
+    base_degenerate = sum(face.calc_area() <= 1e-14 for face in bm.faces)
+    passes = {"fast": 0, "balanced": 2, "high": 4}.get(quality, 2)
+    # Taubin pair limits shrinkage; per-vertex displacement stays bounded.
+    for _ in range(passes):
+        for factor in (0.35, -0.37):
+            changes = []
+            for vert in movable:
+                neighbors = [edge.other_vert(vert).co for edge in vert.link_edges]
+                mean = sum(neighbors, Vector((0, 0, 0))) / len(neighbors)
+                delta = (mean - vert.co) * factor
+                limit = min(extent * 0.0015, min(edge.calc_length() for edge in vert.link_edges) * 0.18)
+                if delta.length > limit > 0:
+                    delta *= limit / delta.length
+                changes.append((vert, vert.co + delta))
+            for vert, position in changes:
+                vert.co = position
+    after = [v.co.copy() for v in bm.verts]
+    bounds_drift = max(abs((max(v[i] for v in after) - min(v[i] for v in after)) - (max(v[i] for v in before) - min(v[i] for v in before))) for i in range(3)) / extent
+    new_degenerate = sum(face.calc_area() <= 1e-14 for face in bm.faces)
+    accepted = bounds_drift <= 0.005 and new_degenerate <= base_degenerate and all(math.isfinite(c) for p in after for c in p)
+    if accepted:
+        bm.normal_update()
+        bm.to_mesh(mesh)
+        mesh.update()
+    bm.free()
+    return {"status": "accepted" if accepted else "rejected", "passes": passes,
+            "protected_vertices": len(protected), "movable_vertices": len(movable),
+            "relative_bounds_drift": bounds_drift, "degenerate_before": base_degenerate,
+            "degenerate_candidate": new_degenerate}
+
+
 def setup_studio(
     metrics: dict[str, Any],
     preset: str = "studio_softbox",
@@ -893,6 +946,8 @@ def main() -> int:
         topology_mode = spec.get("topology_mode", "clean_quad")
         clean_objs: list[bpy.types.Object] = []
         bake_results: list[bool] = []
+        refinement_reports = []
+        adaptive = bool(spec.get("adaptive_refinement"))
 
         for obj in product_objs:
             obj.location.x -= mid_x
@@ -916,6 +971,18 @@ def main() -> int:
             bm.free()
 
             color_attr_name = obj.data.color_attributes[0].name if obj.data.color_attributes else None
+
+            if adaptive:
+                # Preserve imported topology, texture and intentional openings by
+                # default. Avoid voxel remesh on uncertain arbitrary geometry.
+                report = constrained_refinement(obj, spec.get("quality", "balanced"))
+                report["object"] = obj.name
+                refinement_reports.append(report)
+                bake_results.append(False)
+                if not obj.data.materials:
+                    obj.data.materials.append(create_material("FORMA neutral", roughness=0.5))
+                clean_objs.append(obj)
+                continue
 
             if topology_mode == "clean_quad":
                 # Keep original high-res mesh hidden as color/surface transfer source
@@ -1125,6 +1192,7 @@ def main() -> int:
         "artifacts": artifacts,
         "uv_unwrapped": metrics["uv_present"],
         "cycles_baked": action == "import_glb_and_render" and bool(bake_results) and all(bake_results),
+        "adaptive_refinement": refinement_reports if action == "import_glb_and_render" else [],
     }
     result_path = Path(spec.get("result_path", out_dir / "result.json")).resolve()
     result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
