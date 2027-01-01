@@ -74,7 +74,7 @@ export function App() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
   const [newTitle, setNewTitle] = useState("");
-  const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -907,14 +907,14 @@ export function App() {
                           >
                             <option value={2}>Level 2 — Higher polygon cost</option>
                             <option value={1}>Level 1 — Balanced</option>
-                            <option value={0}>Off — Base Quad Mesh</option>
+                            <option value={0}>Off — Base Mesh</option>
                           </select>
                         </label>
                       </>
                     )}
                     {preset === "photo_fit" && (
                       <label htmlFor="depth-scale">
-                        3D Depth / Thickness Ratio (0.15 flat plate – 1.00 full round)
+                        Estimated depth ratio (0.12 thin – 1.00 full depth)
                         <input
                           id="depth-scale"
                           name="depthScale"
@@ -1077,7 +1077,7 @@ export function App() {
                     {(preset === "custom" || isFreeform) && (
                       <>
                         <label htmlFor="base-color">
-                          Base Color
+                          {preset === "triposr_ai" ? "Fallback base color (when source has no texture)" : "Base Color"}
                           <input
                             id="base-color"
                             name="baseColor"

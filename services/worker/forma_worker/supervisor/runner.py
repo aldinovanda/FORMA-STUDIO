@@ -475,7 +475,7 @@ class JobSupervisor:
                 if photo_ids:
                     with self.db.transaction() as conn:
                         prow = conn.execute(
-                            "SELECT relpath FROM assets WHERE id=? AND project_id=?", (photo_ids[0], project_id)
+                            "SELECT relpath FROM assets WHERE id=? AND project_id=? AND kind='photo'", (photo_ids[0], project_id)
                         ).fetchone()
                     if prow:
                         photo_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{prow['relpath']}")
@@ -510,7 +510,7 @@ class JobSupervisor:
         res["reconstruction_notes"] = reconstruction_notes
         res["scale_source"] = parametric.get("scale_source", "estimated")
         metrics = res["geometry_metrics"]
-        if metrics.get("has_nan") or metrics.get("vertex_count", 0) <= 0:
+        if metrics.get("has_nan") or metrics.get("vertex_count", 0) <= 0 or metrics.get("face_count", 0) <= 0:
             raise ValueError("ARTIFACT_INVALID: invalid geometry metrics from Blender")
 
         rev_id = str(uuid.uuid4())

@@ -431,6 +431,12 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
             views = body.orthographic_views
             if set(views) != {"front", "right", "top"} or len(set(views.values())) != 3:
                 raise _error(422, "INVALID_INPUT", "Choose three distinct orthographic front, right and top views.")
+            if not find_blender_binary()[0]:
+                raise _error(503, "ENGINE_UNAVAILABLE", "Blender is required for silhouette-hull export.")
+            with db.transaction() as conn:
+                for asset_id in views.values():
+                    if not conn.execute("SELECT 1 FROM assets WHERE id=? AND project_id=? AND kind='photo'", (asset_id, project_id)).fetchone():
+                        raise _error(422, "INVALID_INPUT", "All orthographic views must be photo assets from the current project.")
         if body.mode in ("photogrammetry", "multi_view_ai", "auto", "hybrid"):
             raise _error(
                 503,
@@ -451,13 +457,12 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
                 )
         if body.mode == "blender_mcp":
             mcp = get_blender_mcp_health()
-            if mcp["availability"] != "ready":
-                raise _error(
-                    503,
-                    "ENGINE_UNAVAILABLE",
-                    mcp["reason_message"] or "Official Blender Lab MCP is not ready.",
-                    details={"engine_id": "blender.mcp.official", "alternatives": ["parametric"]},
-                )
+            raise _error(
+                503,
+                "ENGINE_UNAVAILABLE",
+                mcp["reason_message"] or "Live MCP reconstruction execution is not implemented.",
+                details={"engine_id": "blender.mcp.official", "alternatives": ["parametric", "orthographic_hull"]},
+            )
         return enqueue_job(project_id, "reconstruction", body.idempotency_key, body.model_dump())
 
     @app.post("/api/v1/models/{project_id}/revisions", status_code=202, dependencies=[Depends(guard_write)])

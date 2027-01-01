@@ -26,3 +26,6 @@ Open `http://127.0.0.1:17860` in your browser. All processing runs locally on lo
 - `spec.md` — technical contracts, API, and state machines
 - `FORMA_STUDIO_IMPLEMENTATION_PLAN_v1.1.md` — architecture rationale and roadmap
 - `docs/adr/ADR-000-phase0-spikes.md` — Phase 0 hardware spike evidence & ADR decisions
+
+
+See [Experimental v2 testing and limitations](docs/adr/ADR-009-v2-reconstruction.md) when working on the `upgrade/forma-v2` branch.

@@ -849,7 +849,16 @@ def main() -> int:
         for poly in mesh.polygons:
             poly.use_smooth = True
         mat = spec.get("material") or {}
-        obj.data.materials.append(create_material("Hull neutral material", base_color=tuple(mat.get("base_color_srgb", [0.88, 0.89, 0.91, 1])), roughness=float(mat.get("roughness", 0.5))))
+        rgba = list(mat.get("base_color_srgb", [0.88, 0.89, 0.91, 1.0]))
+        if len(rgba) == 3:
+            rgba.append(1.0)
+        obj.data.materials.append(create_material(
+            "Hull neutral material", base_color=tuple(rgba),
+            roughness=float(mat.get("roughness", 0.5)),
+            metallic=float(mat.get("metallic", 0.0)),
+            transmission=float(mat.get("transmission", 0.0)),
+            ior=float(mat.get("ior", 1.45)),
+        ))
         product_objs, materials, uv_slots = [obj], ["Hull neutral material"], []
     elif action == "import_glb_and_render":
         import_glb_path = spec["import_glb_path"]
@@ -1030,6 +1039,8 @@ def main() -> int:
             mat = spec.get("material") or {}
             bsdf.inputs["Roughness"].default_value = float(mat.get("roughness", 0.5))
             bsdf.inputs["Metallic"].default_value = float(mat.get("metallic", 0.0))
+            if "Transmission Weight" in bsdf.inputs:
+                bsdf.inputs["Transmission Weight"].default_value = float(mat.get("transmission", 0.0))
             if "IOR" in bsdf.inputs:
                 bsdf.inputs["IOR"].default_value = float(mat.get("ior", 1.45))
             if "Coat Weight" in bsdf.inputs:
@@ -1044,7 +1055,10 @@ def main() -> int:
                 attr_n.attribute_name = color_attr_name
                 nt.links.new(attr_n.outputs["Color"], bsdf.inputs["Base Color"])
             else:
-                bsdf.inputs["Base Color"].default_value = (0.91, 0.92, 0.94, 1.0)
+                rgba = list(mat.get("base_color_srgb", [0.91, 0.92, 0.94, 1.0]))
+                if len(rgba) == 3:
+                    rgba.append(1.0)
+                bsdf.inputs["Base Color"].default_value = tuple(rgba)
             nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
             obj.data.materials.clear()
             obj.data.materials.append(hi_mat)

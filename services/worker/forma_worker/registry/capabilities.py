@@ -113,6 +113,20 @@ def probe_capabilities() -> dict[str, Any]:
             "alternatives": [],
         },
         {
+            "id": "reconstruction.orthographic_hull",
+            "display_name": "Three-view silhouette hull (Experimental)",
+            "tier": "Experimental",
+            "provider": "FORMA NumPy visual hull + Blender",
+            "version": "0.1.0",
+            "capabilities": ["orthographic_hull", "approximate_outer_envelope"],
+            "platforms": ["darwin-arm64", "linux-x64", "win-x64"],
+            "license_status": "FORMA source + local Blender",
+            "availability": "ready" if blender_bin else "unavailable",
+            "reason_code": None if blender_bin else "BLENDER_NOT_FOUND",
+            "reason_message": "Experimental: requires confirmed orthographic views; no hidden geometry or texture recovery." if blender_bin else "Blender executable not found.",
+            "alternatives": ["single_image_ai", "parametric"],
+        },
+        {
             "id": "scan.sparse",
             "display_name": "Photogrammetry SfM (Sparse)",
             "tier": "P1 Extension",
@@ -126,9 +140,9 @@ def probe_capabilities() -> dict[str, Any]:
             "reason_message": (
                 None
                 if colmap_bin
-                else "COLMAP binary not installed on host. Parametric & hybrid modes remain ready."
+                else "COLMAP binary not installed on host. Parametric and silhouette-hull modes are independent."
             ),
-            "alternatives": ["parametric", "hybrid"],
+            "alternatives": ["parametric", "orthographic_hull"],
         },
         {
             "id": "ai.vision_assistant",
