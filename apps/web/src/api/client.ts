@@ -86,6 +86,7 @@ export interface JobRecord {
   state: string;
   progress?: { stage?: string; message?: string; completed_units?: number; total_units?: number };
   error?: { code: string; message: string; retryable: boolean } | null;
+  artifacts?: Array<{ asset_id: string; role: string; status: string }>;
   created_at: string;
   updated_at: string;
 }

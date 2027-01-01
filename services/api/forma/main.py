@@ -628,7 +628,7 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
             raise _error(404, "ARTIFACT_INVALID", "Master .blend file missing on disk.")
 
         # Copy to an editable working copy so the committed revision stays immutable
-        working_copy = blend_path.parent / f"editable-{revision_id[:8]}.blend"
+        working_copy = blend_path.parent / f"editable-{revision_id[:8]}-{uuid.uuid4().hex[:8]}.blend"
         shutil.copy2(blend_path, working_copy)
 
         _launch_blender_gui(blender_bin, working_copy)

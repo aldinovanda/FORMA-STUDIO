@@ -158,7 +158,7 @@ export function App() {
   }, []);
 
   const pollJob = useCallback(
-    async (jobId: string, projectId: string): Promise<ProjectDetail | null> => {
+    async (jobId: string, projectId: string): Promise<{ project: ProjectDetail; job: JobRecord }> => {
       for (let i = 0; i < 1800; i++) {
         const job = await api.getJob(jobId);
         setActiveJob(job);
@@ -167,7 +167,7 @@ export function App() {
           if (job.state === "failed" || job.state === "canceled") {
             throw new Error(job.error ? `[${job.error.code}] ${job.error.message}` : `Job ${job.state}`);
           }
-          return updated;
+          return { project: updated, job };
         }
         await new Promise((r) => setTimeout(r, 350));
       }
@@ -186,6 +186,9 @@ export function App() {
   const isFreeform = preset === "triposr_ai" || preset === "orthographic_hull";
   const validHullViews = Object.values(hullViews).every((id) => photos.some((p) => p.id === id))
     && new Set(Object.values(hullViews)).size === 3 && hullConfirmed;
+  const canGenerate = !busyLabel
+    && (preset !== "orthographic_hull" || validHullViews)
+    && ((preset !== "triposr_ai" && preset !== "photo_fit") || Boolean(primaryId));
   useEffect(() => {
     setPrimaryPhotoId("");
     setHullViews({ front: "", right: "", top: "" });
@@ -261,10 +264,12 @@ export function App() {
     }
   };
 
-  const handleGenerateModel = async () => {
-    if (!activeProject) return;
+  const handleGenerateModel = async (openAfter = false) => {
+    if (!activeProject || busyLabel) return;
     try {
       setErrorMsg(null);
+      setBlenderStatusMsg(null);
+      setActiveJob(null);
       if (preset === "orthographic_hull" && !validHullViews) throw new Error("Select and confirm three distinct orthographic views.");
       if ((preset === "triposr_ai" || preset === "photo_fit") && !primaryId) throw new Error("Select a reference photo.");
       if (isFreeform && useMeasurement && (!Number.isFinite(anchorValue) || anchorValue <= 5 || anchorValue > 1000)) throw new Error("Enter a measured dimension above 5 and at most 1000 mm.");
@@ -306,8 +311,25 @@ export function App() {
           artwork_asset_id: artwork?.id ?? null,
         },
       });
-      await pollJob(accepted.job_id, activeProject.id);
+      const { project: updated, job } = await pollJob(accepted.job_id, activeProject.id);
+      // Match the revision to this job's published BLEND artifact, never an older
+      // active revision or a reference-only scene.
+      const blendArtifact = job.artifacts?.find((a) => a.role === "model_blend" && a.status === "published");
+      const revision = updated.revisions.find((r) => r.blend_asset_id === blendArtifact?.asset_id);
+      if (job.state !== "succeeded" || !revision) {
+        throw new Error("Reconstruction did not publish a complete model revision. Check the job history.");
+      }
       setTab("model");
+      if (openAfter) {
+        setBusyLabel("Opening generated 3D mesh in Blender...");
+        try {
+          const opened = await api.openInBlender(revision.id);
+          if (!opened.opened) throw new Error("Blender did not accept the generated file.");
+          setBlenderStatusMsg(`Generated model opened in Blender ${opened.blender_version} (${opened.working_copy_relpath})`);
+        } catch (err) {
+          setErrorMsg(`3D model saved successfully, but Blender could not be opened: ${String(err)}. Use Open in Blender or download the BLEND file from this revision.`);
+        }
+      }
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -737,6 +759,36 @@ export function App() {
                     </>
                   )}
 
+                  {photos.length > 0 && (
+                    <div className="reference-picker" style={{ marginTop: 16 }}>
+                      <strong>Quick reconstruction</strong>
+                      <label>Method
+                        <select value={preset} onChange={(e) => setPreset(e.target.value as Preset)}>
+                          <option value="triposr_ai">Single-image AI · TripoSR</option>
+                          <option value="orthographic_hull">Three-view silhouette hull</option>
+                          <option value="photo_fit">Single silhouette · approximate photo fit</option>
+                          <option value="bottle">Bottle</option>
+                          <option value="box">Box</option>
+                          <option value="can">Can</option>
+                          <option value="jar">Jar</option>
+                          <option value="tube">Tube</option>
+                          <option value="custom">Custom Packaging</option>
+                        </select>
+                      </label>
+                      {(preset === "triposr_ai" || preset === "photo_fit") && (
+                        <div className="reference-options">
+                          {photos.map((photo, i) => (
+                            <button type="button" key={photo.id} className={`reference-option ${primaryId === photo.id ? "selected" : ""}`} onClick={() => setPrimaryPhotoId(photo.id)} aria-pressed={primaryId === photo.id}>
+                              <img src={`/api/v1/assets/${photo.id}/content`} alt={`Reference ${i + 1}`} loading="lazy" />
+                              <span>View {i + 1}{photo.relpath.includes("/split-") ? " · split" : ""}</span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      <p className="engine-meta">{preset === "orthographic_hull" ? (validHullViews ? "Three views confirmed. Ready to build the approximate outer envelope." : "Confirm front, right and top views in Reconstruction settings before generating.") : preset === "triposr_ai" || preset === "photo_fit" ? "The selected photo is used to generate the mesh. Other photos are not fused in this mode." : "This method builds a procedural model using the dimensions in Reconstruction settings."} The generated editable mesh will open in Blender; references-only is a separate manual modeling option.</p>
+                    </div>
+                  )}
+
                   {blenderStatusMsg && (
                     <div className="status-chip" style={{ marginTop: 14, color: "var(--ok)" }}>
                       <span className="dot ready" />
@@ -755,17 +807,24 @@ export function App() {
                     <div className="row">
                       <button
                         className="primary"
-                        disabled={(photos.length === 0 && artworks.length === 0) || Boolean(busyLabel)}
-                        onClick={() => void handleOpenRefsInBlender()}
+                        disabled={!canGenerate || photos.length === 0}
+                        onClick={() => void handleGenerateModel(true)}
                       >
-                        Open references in Blender
+                        Generate 3D &amp; Open in Blender
                       </button>
                       <button
-                        className="primary"
+                        className="secondary"
                         disabled={Boolean(busyLabel)}
                         onClick={() => setTab("reconstruct")}
                       >
-                        Continue to reconstruction →
+                        Reconstruction settings →
+                      </button>
+                      <button
+                        className="secondary"
+                        disabled={(photos.length === 0 && artworks.length === 0) || Boolean(busyLabel)}
+                        onClick={() => void handleOpenRefsInBlender()}
+                      >
+                        Open references only
                       </button>
                     </div>
                   </div>
@@ -1121,9 +1180,14 @@ export function App() {
                     <button className="secondary" onClick={() => setTab("capture")}>
                       ← Back to Capture
                     </button>
-                    <button className="primary" disabled={Boolean(busyLabel) || (preset === "orthographic_hull" && !validHullViews) || ((preset === "triposr_ai" || preset === "photo_fit") && !primaryId)} onClick={handleGenerateModel}>
-                      {busyLabel || "Generate Editable BLEND + GLB →"}
-                    </button>
+                    <div className="row">
+                      <button className="secondary" disabled={!canGenerate} onClick={() => void handleGenerateModel()}>
+                        Generate BLEND + GLB
+                      </button>
+                      <button className="primary" disabled={!canGenerate} onClick={() => void handleGenerateModel(true)}>
+                        Generate 3D &amp; Open in Blender →
+                      </button>
+                    </div>
                   </div>
                 </>
               )}
