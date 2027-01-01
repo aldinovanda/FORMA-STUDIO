@@ -3,7 +3,7 @@ import { api, CapabilitiesResponse, EngineSettings, ensureSession, JobRecord, Pr
 import { ModelViewer } from "./viewer/ModelViewer";
 
 type Tab = "dashboard" | "capture" | "reconstruct" | "model" | "studio" | "mockup" | "engines";
-type Preset = "triposr_ai" | "photo_fit" | "bottle" | "box" | "can" | "jar" | "tube" | "custom";
+type Preset = "triposr_ai" | "orthographic_hull" | "photo_fit" | "bottle" | "box" | "can" | "jar" | "tube" | "custom";
 
 function hexToSrgb(hex: string): [number, number, number, number] {
   const clean = hex.replace("#", "");
@@ -38,6 +38,10 @@ interface RevisionQc {
   uv_unwrapped?: boolean;
   cycles_baked?: boolean;
   reference_qa?: ReferenceQa;
+  reference_asset_ids_used?: string[];
+  reconstruction_notes?: string[];
+  scale_source?: string;
+  geometry_metrics?: { vertex_count?: number; face_count?: number; non_manifold_edges?: number; boundary_edges?: number; degenerate_faces?: number; bbox_mm?: { width_mm: number; depth_mm: number; height_mm: number } };
 }
 
 function parseRevisionQc(raw?: string): RevisionQc {
@@ -69,7 +73,8 @@ export function App() {
   const [caps, setCaps] = useState<CapabilitiesResponse | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [activeProject, setActiveProject] = useState<ProjectDetail | null>(null);
-  const [newTitle, setNewTitle] = useState("Bottle Packaging Demo");
+  const [newTitle, setNewTitle] = useState("");
+  const [inspectorOpen, setInspectorOpen] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeJob, setActiveJob] = useState<JobRecord | null>(null);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -92,7 +97,14 @@ export function App() {
   const [customShape, setCustomShape] = useState<"lathe" | "box">("lathe");
   const [includeCap, setIncludeCap] = useState(true);
   const [depthScale, setDepthScale] = useState("0.30");
-  const [subsurfLevel, setSubsurfLevel] = useState(2);
+  const [subsurfLevel, setSubsurfLevel] = useState(1);
+  const [primaryPhotoId, setPrimaryPhotoId] = useState("");
+  const [hullViews, setHullViews] = useState<Record<"front" | "right" | "top", string>>({ front: "", right: "", top: "" });
+  const [hullConfirmed, setHullConfirmed] = useState(false);
+  const [useMeasurement, setUseMeasurement] = useState(false);
+  const [anchorDimension, setAnchorDimension] = useState<"width" | "height" | "depth" | "diameter">("width");
+  const [anchorValue, setAnchorValue] = useState(180);
+  const [hullQuality, setHullQuality] = useState<"fast" | "balanced" | "high">("balanced");
   const [topologyMode, setTopologyMode] = useState<"clean_quad" | "raw_subsurf">("clean_quad");
   const [heightMm, setHeightMm] = useState(180);
   const [diameterMm, setDiameterMm] = useState(65);
@@ -147,19 +159,19 @@ export function App() {
 
   const pollJob = useCallback(
     async (jobId: string, projectId: string): Promise<ProjectDetail | null> => {
-      for (let i = 0; i < 600; i++) {
+      for (let i = 0; i < 1800; i++) {
         const job = await api.getJob(jobId);
         setActiveJob(job);
         if (["succeeded", "failed", "canceled", "partial_success"].includes(job.state)) {
           const updated = await openProject(projectId);
-          if (job.state === "failed" && job.error) {
-            setErrorMsg(`[${job.error.code}] ${job.error.message}`);
+          if (job.state === "failed" || job.state === "canceled") {
+            throw new Error(job.error ? `[${job.error.code}] ${job.error.message}` : `Job ${job.state}`);
           }
           return updated;
         }
         await new Promise((r) => setTimeout(r, 350));
       }
-      return null;
+      throw new Error("Job is still running. Check project history before submitting another job.");
     },
     [openProject]
   );
@@ -168,6 +180,18 @@ export function App() {
     () => activeProject?.assets.filter((a) => a.kind === "photo") ?? [],
     [activeProject]
   );
+  const primaryId = photos.some((p) => p.id === primaryPhotoId)
+    ? primaryPhotoId
+    : photos.find((p) => p.relpath.includes("/split-"))?.id ?? photos[0]?.id ?? "";
+  const isFreeform = preset === "triposr_ai" || preset === "orthographic_hull";
+  const validHullViews = Object.values(hullViews).every((id) => photos.some((p) => p.id === id))
+    && new Set(Object.values(hullViews)).size === 3 && hullConfirmed;
+  useEffect(() => {
+    setPrimaryPhotoId("");
+    setHullViews({ front: "", right: "", top: "" });
+    setHullConfirmed(false);
+  }, [activeProject?.id]);
+
   const artworks = useMemo(
     () => activeProject?.assets.filter((a) => a.kind === "artwork") ?? [],
     [activeProject]
@@ -180,20 +204,10 @@ export function App() {
     return map;
   }, [activeProject]);
 
-  const detectedCategory = useMemo(() => {
-    for (const v of activeProject?.photo_views ?? []) {
-      const hint = parseQc(v.qc_json).category_hint;
-      if (hint && ["bottle", "box", "can", "jar", "tube"].includes(hint)) {
-        return hint as Preset;
-      }
-    }
-    return null;
-  }, [activeProject]);
-
   const handleCreateProject = async () => {
     try {
       setErrorMsg(null);
-      const created = await api.createProject(newTitle.trim() || "Untitled Project");
+      const created = await api.createProject(newTitle.trim() || "Untitled Project", "product");
       await refreshProjects();
       await openProject(created.id);
       setTab("capture"); // Always start cleanly at Step 01!
@@ -219,7 +233,7 @@ export function App() {
       }
       if (totalSplits > 0) {
         setSplitNotice(
-          `Multi-view sheet detected: automatically split into ${totalSplits} separate views (front/side/back/top) ready for 3D.`
+          `Multi-view sheet detected: split into ${totalSplits} candidate views. Confirm each camera orientation before multi-view reconstruction.`
         );
       }
       await openProject(activeProject.id);
@@ -237,7 +251,7 @@ export function App() {
       setBusyLabel("Analyzing photos & generating masks...");
       const accepted = await api.startAnalysis(
         activeProject.id,
-        photos.map((p) => p.id)
+        photos.slice(0, 12).map((p) => p.id)
       );
       await pollJob(accepted.job_id, activeProject.id);
     } catch (err) {
@@ -251,23 +265,28 @@ export function App() {
     if (!activeProject) return;
     try {
       setErrorMsg(null);
-      setBusyLabel(preset === "triposr_ai" ? "Running offline TripoSR AI 3D..." : "Building 3D model in Blender...");
+      if (preset === "orthographic_hull" && !validHullViews) throw new Error("Select and confirm three distinct orthographic views.");
+      if ((preset === "triposr_ai" || preset === "photo_fit") && !primaryId) throw new Error("Select a reference photo.");
+      if (isFreeform && useMeasurement && (!Number.isFinite(anchorValue) || anchorValue <= 5 || anchorValue > 1000)) throw new Error("Enter a measured dimension above 5 and at most 1000 mm.");
+      setBusyLabel(preset === "triposr_ai" ? "Running local TripoSR..." : preset === "orthographic_hull" ? "Fusing three silhouettes in Blender..." : "Building 3D model in Blender...");
       const artwork = artworks[0];
       const accepted = await api.startReconstruction(activeProject.id, {
-        mode: preset === "triposr_ai" ? "single_image_ai" : "parametric",
-        photo_asset_ids: photos.map((p) => p.id),
-        object_category: preset === "triposr_ai" ? "unknown" : preset,
-        scale_anchor: { dimension: "height", value_mm: heightMm },
+        mode: preset === "triposr_ai" ? "single_image_ai" : preset === "orthographic_hull" ? "orthographic_hull" : "parametric",
+        photo_asset_ids: preset === "orthographic_hull" ? Object.values(hullViews) : (preset === "triposr_ai" || preset === "photo_fit") ? [primaryId] : photos.slice(0, 12).map((p) => p.id),
+        orthographic_views: preset === "orthographic_hull" ? hullViews : {},
+        quality: hullQuality,
+        object_category: isFreeform ? "unknown" : preset,
+        scale_anchor: isFreeform ? (useMeasurement ? { dimension: anchorDimension, value_mm: anchorValue } : null) : { dimension: "height", value_mm: heightMm },
         parametric: {
           schema_version: 1,
-          preset: preset === "triposr_ai" ? "photo_fit" : preset,
+          preset: isFreeform ? "photo_fit" : preset,
           custom_shape: customShape,
           include_cap: includeCap,
           depth_scale: Number(depthScale) || 0.3,
           subsurf_level: subsurfLevel,
           topology_mode: topologyMode,
           dimensions_mm:
-            preset === "box" || (preset === "custom" && customShape === "box")
+            isFreeform ? {} : preset === "box" || (preset === "custom" && customShape === "box")
               ? { height_mm: heightMm, width_mm: widthMm, depth_mm: depthMm, bevel_mm: bevelMm }
               : preset === "custom"
                 ? {
@@ -277,10 +296,10 @@ export function App() {
                     bottom_diameter_mm: bottomDiameterMm,
                   }
                 : { height_mm: heightMm, diameter_mm: diameterMm, width_mm: widthMm },
-          scale_source: "user_measurement",
+          scale_source: isFreeform && !useMeasurement ? "relative" : "user_measurement",
           material: {
             base_color_srgb: hexToSrgb(baseColorHex),
-            roughness: Number(roughness) || 0.3,
+            roughness: Number(roughness),
             metallic: Number(metallic) || 0.0,
             transmission: Number(transmission) || 0.0,
           },
@@ -392,11 +411,11 @@ export function App() {
     if (!activeProject) return;
     try {
       setErrorMsg(null);
-      setBusyLabel("Building TripoSR AI 3D + Clean Quad Subsurf & Launching Blender...");
+      setBusyLabel("Preparing Blender reference scene...");
       const res = await api.openReferencesInBlender(activeProject.id);
       await openProject(activeProject.id);
-      setBlenderStatusMsg(`Model 3D sudah dibuka di ${res.blender_version}. Siap render studio atau ekspor ke Layered PSD.`);
-      setTab("studio"); // Automatically advance to next step (Export / Studio Render -> PSD)
+      setBlenderStatusMsg(`Reference images opened in Blender ${res.blender_version}. Generate a model through Reconstruct to create a revision.`);
+      setTab("reconstruct");
     } catch (err) {
       setErrorMsg(String(err));
     } finally {
@@ -463,11 +482,11 @@ export function App() {
   const isPipelineTab = ["capture", "reconstruct", "model", "studio", "mockup"].includes(tab);
 
   return (
-    <div className="shell">
+    <div className={`shell ${inspectorOpen ? "" : "inspector-collapsed"} ${tab === "model" ? "model-workspace" : ""}`}>
       <header className="topbar">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true" />
-          <span className="brand-name">FORMA</span>
+          <span className="brand-name">FORMA<span className="brand-edition"> / STUDIO</span></span>
           {activeProject && (
             <>
               <span className="divider-v" />
@@ -482,7 +501,10 @@ export function App() {
               {readyCount}/{totalEngines} Engines Ready
             </span>
           </button>
-          <span className="status-chip">Offline Local</span>
+          <span className="status-chip">Local workspace</span>
+          <button className="secondary inspector-toggle" onClick={() => setInspectorOpen((v) => !v)} aria-pressed={inspectorOpen}>
+            {inspectorOpen ? "Hide assistant" : "Show assistant"}
+          </button>
         </div>
       </header>
 
@@ -533,7 +555,7 @@ export function App() {
             <div className="page-header">
               <div>
                 <h1 className="page-title">Projects</h1>
-                <p className="page-sub">Local-first packaging studio. All files stay on this Mac.</p>
+                <p className="page-sub">A local creative workspace for objects, 3D models and mockups.</p>
               </div>
             </div>
 
@@ -558,7 +580,7 @@ export function App() {
             <div className="grid-2">
               {projects.length === 0 ? (
                 <div className="card-subtle" style={{ gridColumn: "1 / -1", color: "var(--text-secondary)" }}>
-                  No projects yet. Create one above to start offline packaging reconstruction.
+                  Create a project to start with reference photos, 3D reconstruction and studio rendering.
                 </div>
               ) : (
                 projects.map((p) => (
@@ -596,7 +618,7 @@ export function App() {
             <div className="page-header">
               <div>
                 <h1 className="page-title">01 · Capture & Photo QC</h1>
-                <p className="page-sub">Upload product photos & label artwork, run QC, then continue to 3D reconstruction.</p>
+                <p className="page-sub">Upload object photos or a contact sheet. Inspect the masks and choose reference views before reconstruction.</p>
               </div>
             </div>
             <div className="card">
@@ -642,7 +664,7 @@ export function App() {
                   {photos.length > 0 && (
                     <>
                       <div className="nav-section" style={{ padding: "16px 0 4px" }}>
-                        Uploaded Product Photos ({photos.length})
+                        Reference images ({photos.length})
                       </div>
                       <div className="thumb-grid">
                         {photos.map((photo) => {
@@ -736,14 +758,14 @@ export function App() {
                         disabled={(photos.length === 0 && artworks.length === 0) || Boolean(busyLabel)}
                         onClick={() => void handleOpenRefsInBlender()}
                       >
-                        Build AI 3D & Open in Blender →
+                        Open references in Blender
                       </button>
                       <button
-                        className="secondary"
+                        className="primary"
                         disabled={Boolean(busyLabel)}
                         onClick={() => setTab("reconstruct")}
                       >
-                        Or Build 3D in Web (Optional) →
+                        Continue to reconstruction →
                       </button>
                     </div>
                   </div>
@@ -757,8 +779,8 @@ export function App() {
           <>
             <div className="page-header">
               <div>
-                <h1 className="page-title">02 · Parametric Reconstruction</h1>
-                <p className="page-sub">Confirm packaging preset and real-world dimensions, then build the 3D model.</p>
+                <h1 className="page-title">02 · Reconstruction Studio</h1>
+                <p className="page-sub">Choose the appropriate reconstruction method, review its source images, and create an editable Blender model.</p>
               </div>
             </div>
             <div className="card">
@@ -784,13 +806,11 @@ export function App() {
                       )}
                       <div>
                         <div style={{ fontWeight: 500, fontSize: 12 }}>
-                          Using {photos.length} reference photo{photos.length === 1 ? "" : "s"}
+                          {photos.length} available reference image{photos.length === 1 ? "" : "s"}
                           {artworks.length > 0 ? ` + ${artworks.length} label artwork` : ""}
                         </div>
                         <div className="engine-meta" style={{ marginTop: 2 }}>
-                          {detectedCategory
-                            ? `Suggested preset from photo QC: ${detectedCategory}`
-                            : "Dimensions use your measurement anchor below."}
+                          Select the specific source images for the chosen engine. Geometry and material are not identified by aspect ratio.
                         </div>
                       </div>
                     </div>
@@ -798,14 +818,16 @@ export function App() {
 
                   <div className="grid-2">
                     <label htmlFor="preset-select">
-                      Packaging Preset
+                      Reconstruction method
                       <select
                         id="preset-select"
                         name="preset"
                         value={preset}
                         onChange={(e) => setPreset(e.target.value as Preset)}
                       >
-                        <option value="triposr_ai">AI 3D Reconstruction (TripoSR Offline — Any Object)</option>
+                        <option value="triposr_ai">Single-image AI · TripoSR</option>
+                        <option value="orthographic_hull">Three-view silhouette hull · experimental</option>
+                        <option value="photo_fit">Single silhouette · approximate photo fit</option>
                         <option value="bottle">Bottle</option>
                         <option value="box">Box</option>
                         <option value="can">Can</option>
@@ -814,6 +836,53 @@ export function App() {
                         <option value="custom">Custom Packaging</option>
                       </select>
                     </label>
+                    {(preset === "triposr_ai" || preset === "photo_fit") && (
+                      <div className="reference-picker">
+                        <strong>Primary reference</strong>
+                        <p className="engine-meta">Only this image is used to build geometry. Other images are not fused in this mode.</p>
+                        <div className="reference-options">
+                          {photos.map((photo, i) => (
+                            <button type="button" key={photo.id} className={`reference-option ${primaryId === photo.id ? "selected" : ""}`} onClick={() => setPrimaryPhotoId(photo.id)} aria-pressed={primaryId === photo.id}>
+                              <img src={`/api/v1/assets/${photo.id}/content`} alt={`Reference ${i + 1}`} loading="lazy" />
+                              <span>View {i + 1}{photo.relpath.includes("/split-") ? " · split" : ""}</span>
+                            </button>
+                          ))}
+                        </div>
+                        {photos.length === 0 && <p className="engine-meta">Upload a reference image first.</p>}
+                      </div>
+                    )}
+                    {preset === "orthographic_hull" && (
+                      <div className="reference-picker">
+                        <strong>Confirm three orthographic views</strong>
+                        <p className="engine-meta">Use uncropped front, right and top views of the same object. Top must have the front edge at the bottom. This mode estimates the outer envelope, not interior or hidden details; texture is not reconstructed.</p>
+                        <div className="grid-3">
+                          {(["front", "right", "top"] as const).map((role) => (
+                            <label key={role}>
+                              {role.charAt(0).toUpperCase() + role.slice(1)}
+                              <select value={hullViews[role]} onChange={(e) => { setHullViews((v) => ({ ...v, [role]: e.target.value })); setHullConfirmed(false); }}>
+                                <option value="">Select a view</option>
+                                {photos.map((p, i) => <option key={p.id} value={p.id}>View {i + 1}{p.relpath.includes("/split-") ? " · split" : ""}</option>)}
+                              </select>
+                              {hullViews[role] && photos.some((p) => p.id === hullViews[role]) && <img className="hull-thumbnail" src={`/api/v1/assets/${hullViews[role]}/content`} alt={`${role} reference`} />}
+                            </label>
+                          ))}
+                        </div>
+                        <label className="checkline"><input type="checkbox" checked={hullConfirmed} onChange={(e) => setHullConfirmed(e.target.checked)} /> I confirmed the view orientations and full silhouettes.</label>
+                        <label>Voxel quality<select value={hullQuality} onChange={(e) => setHullQuality(e.target.value as "fast" | "balanced" | "high")}><option value="fast">Draft · 48</option><option value="balanced">Balanced · 72</option><option value="high">Detail · 96</option></select></label>
+                      </div>
+                    )}
+                    {isFreeform && (
+                      <div className="reference-picker">
+                        <strong>Model scale</strong>
+                        <label className="checkline"><input type="checkbox" checked={useMeasurement} onChange={(e) => setUseMeasurement(e.target.checked)} /> I have a real-world measurement</label>
+                        {useMeasurement ? (
+                          <div className="grid-2">
+                            <label>Dimension<select value={anchorDimension} onChange={(e) => setAnchorDimension(e.target.value as typeof anchorDimension)}><option value="width">Width</option><option value="height">Height</option><option value="depth">Depth</option><option value="diameter">Diameter (horizontal max)</option></select></label>
+                            <label>Measured value (mm)<input type="number" min={6} max={1000} value={anchorValue} onChange={(e) => setAnchorValue(Number(e.target.value))} /></label>
+                          </div>
+                        ) : <p className="engine-meta">Relative scale: proportions are preserved; physical size is not claimed.</p>}
+                      </div>
+                    )}
                     {preset === "triposr_ai" && (
                       <>
                         <label htmlFor="topology-mode">
@@ -824,8 +893,8 @@ export function App() {
                             value={topologyMode}
                             onChange={(e) => setTopologyMode(e.target.value as "clean_quad" | "raw_subsurf")}
                           >
-                            <option value="clean_quad">Clean Quad Remesh + Color Transfer + PBR (Recommended)</option>
-                            <option value="raw_subsurf">Fast Smooth + Subsurf Only</option>
+                            <option value="clean_quad">Adaptive voxel remesh + texture bake</option>
+                            <option value="raw_subsurf">Preserve source topology + gentle smoothing</option>
                           </select>
                         </label>
                         <label htmlFor="subsurf-level">
@@ -836,8 +905,8 @@ export function App() {
                             value={subsurfLevel}
                             onChange={(e) => setSubsurfLevel(Number(e.target.value))}
                           >
-                            <option value={2}>Level 2 — Ultra Smooth (Recommended)</option>
-                            <option value={1}>Level 1 — Balanced Smooth</option>
+                            <option value={2}>Level 2 — Higher polygon cost</option>
+                            <option value={1}>Level 1 — Balanced</option>
                             <option value={0}>Off — Base Quad Mesh</option>
                           </select>
                         </label>
@@ -872,8 +941,9 @@ export function App() {
                         </select>
                       </label>
                     )}
+                    {!isFreeform && (<>
                     <label htmlFor="height-mm">
-                      Height (mm · user measurement)
+                      Height (mm · preset dimension)
                       <input
                         id="height-mm"
                         name="heightMm"
@@ -990,6 +1060,7 @@ export function App() {
                         />
                       </label>
                     )}
+                    </>)}
                     <label htmlFor="surface-roughness">
                       Surface Roughness (0.00 glossy – 1.00 matte)
                       <input
@@ -1003,7 +1074,7 @@ export function App() {
                         onChange={(e) => setRoughness(e.target.value)}
                       />
                     </label>
-                    {preset === "custom" && (
+                    {(preset === "custom" || isFreeform) && (
                       <>
                         <label htmlFor="base-color">
                           Base Color
@@ -1050,7 +1121,7 @@ export function App() {
                     <button className="secondary" onClick={() => setTab("capture")}>
                       ← Back to Capture
                     </button>
-                    <button className="primary" disabled={Boolean(busyLabel)} onClick={handleGenerateModel}>
+                    <button className="primary" disabled={Boolean(busyLabel) || (preset === "orthographic_hull" && !validHullViews) || ((preset === "triposr_ai" || preset === "photo_fit") && !primaryId)} onClick={handleGenerateModel}>
                       {busyLabel || "Generate Editable BLEND + GLB →"}
                     </button>
                   </div>
@@ -1065,7 +1136,7 @@ export function App() {
             <div className="page-header">
               <div>
                 <h1 className="page-title">03 · 3D Model Viewer</h1>
-                <p className="page-sub">Inspect geometry & proportions. Blender master .blend preserves Subsurf modifier & studio PBR.</p>
+                <p className="page-sub">Inspect proportions, topology and source evidence. Open the editable Blender revision for detailed modeling.</p>
               </div>
               <div className="row">
                 <button className="secondary" onClick={() => setWireframe((w) => !w)}>
@@ -1079,6 +1150,21 @@ export function App() {
               </div>
             </div>
             <ModelViewer glbUrl={glbUrl} wireframe={wireframe} />
+            {activeRevision && (
+              <section className="card-subtle model-report">
+                <div className="between"><strong>Reconstruction report</strong><span className="tier-tag">{activeRevision.engine_id}</span></div>
+                <div className="report-grid">
+                  <div><span>Vertices (base)</span><strong>{activeRevQc.geometry_metrics?.vertex_count?.toLocaleString() ?? "—"}</strong></div>
+                  <div><span>Faces (base)</span><strong>{activeRevQc.geometry_metrics?.face_count?.toLocaleString() ?? "—"}</strong></div>
+                  <div><span>Non-manifold edges</span><strong>{activeRevQc.geometry_metrics?.non_manifold_edges ?? "—"}</strong></div>
+                  <div><span>Reference images used</span><strong>{activeRevQc.reference_asset_ids_used?.length ?? "—"}</strong></div>
+                  <div><span>Scale source</span><strong>{activeRevQc.scale_source ?? "Unverified"}</strong></div>
+                  <div><span>Degenerate faces</span><strong>{activeRevQc.geometry_metrics?.degenerate_faces ?? "—"}</strong></div>
+                </div>
+                {activeRevQc.reconstruction_notes?.map((note) => <p key={note} className="engine-meta">{note}</p>)}
+                {activeRevQc.geometry_metrics?.bbox_mm && <p className="engine-meta">Workspace bounds (W × D × H): {activeRevQc.geometry_metrics.bbox_mm.width_mm} × {activeRevQc.geometry_metrics.bbox_mm.depth_mm} × {activeRevQc.geometry_metrics.bbox_mm.height_mm} mm. Relative scale is not a physical measurement.</p>}
+              </section>
+            )}
             {activeRevQc.reference_qa?.available && (
               <div className="card-subtle">
                 <div className="between">
@@ -1094,7 +1180,7 @@ export function App() {
                     </span>
                   </div>
                   <div className="row">
-                    {activeRevQc.retopo_quad && <span className="tier-tag">Clean Quad Retopo</span>}
+                    {activeRevQc.retopo_quad && <span className="tier-tag">Quad remesh</span>}
                     {activeRevQc.uv_unwrapped && <span className="tier-tag">Smart UV</span>}
                     {activeRevQc.cycles_baked && <span className="tier-tag">1024px Cycles Bake</span>}
                   </div>
