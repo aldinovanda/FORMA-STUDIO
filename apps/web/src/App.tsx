@@ -40,7 +40,7 @@ interface RevisionQc {
   reference_qa?: ReferenceQa;
   reference_asset_ids_used?: string[];
   source_glb_asset_id?: string;
-  radial_reconstruction?: { status: string; reason: string; method?: string; fit_residual?: number; central_opening?: boolean; appearance?: string };
+  radial_reconstruction?: { status: string; reason: string; method?: string; fit_residual?: number; central_opening?: boolean; appearance?: string; reference_fit?: {asset_ids: string[]; target_height_ratio: number; fitted_height_ratio: number; projected_envelope_error: number; limitation: string} };
   automatic_analysis?: { route: { mode: string; reason: string; requires_review?: boolean }; vision: { status: string; object_description?: string; geometry_notes?: string; material_hint?: string; uncertainty?: string; reason?: string }; references: Array<{asset_id: string}>; excluded: Array<{asset_id: string; reason: string}> };
   adaptive_refinement?: Array<{object: string; status: string; passes?: number; protected_vertices?: number; reason?: string}>;
   reconstruction_notes?: string[];
@@ -780,7 +780,7 @@ export function App() {
                       </label>
                       <label className="checkline"><input type="checkbox" checked={autoOpenBlender} onChange={(e) => setAutoOpenBlender(e.target.checked)} /> Automatically open the finished 3D model in Blender</label>
                       {photos.length > 12 && <p className="engine-note">Automatic mode evaluates up to 12 references per job (most recent first, confirmed views prioritized). Remaining photos stay in the project.</p>}
-                      <p className="engine-meta">Unconfirmed multiple photos are analyzed locally; neural geometry currently uses one selected image. Confirm orthographic front/right/top in advanced settings to use three-view geometry fusion.</p>
+                      <p className="engine-meta">Automatic mode evaluates local references. Matching side views can constrain supported thin rotational shapes; optional Stable Fast 3D is used at High quality if its local pack is present. No cloud inference.</p>
                     </div>
                   )}
 
@@ -1239,6 +1239,7 @@ export function App() {
                     <strong>Geometry rebuilding · {activeRevQc.radial_reconstruction.status}</strong>
                     <p className="engine-meta">{activeRevQc.radial_reconstruction.reason}</p>
                     {activeRevQc.radial_reconstruction.appearance && <p className="engine-meta">{activeRevQc.radial_reconstruction.appearance}</p>}
+                    {activeRevQc.radial_reconstruction.reference_fit && <p className="engine-meta">Reference side views: {activeRevQc.radial_reconstruction.reference_fit.asset_ids.length} · Height/diameter target {(activeRevQc.radial_reconstruction.reference_fit.target_height_ratio*100).toFixed(1)}% · Fitted {(activeRevQc.radial_reconstruction.reference_fit.fitted_height_ratio*100).toFixed(1)}%. {activeRevQc.radial_reconstruction.reference_fit.limitation}</p>}
                     {activeRevQc.radial_reconstruction.fit_residual !== undefined && <p className="engine-meta">Source-surface residual (relative radius): {(activeRevQc.radial_reconstruction.fit_residual * 100).toFixed(2)}%. Not reference accuracy.</p>}
                   </div>
                 )}

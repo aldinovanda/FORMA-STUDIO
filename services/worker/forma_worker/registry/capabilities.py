@@ -12,6 +12,7 @@ from typing import Any
 
 from engines.ai.llama_adapter.adapter import locate_llama_runtime
 from engines.reconstruction.generative.triposr_adapter import probe_triposr
+from engines.reconstruction.generative.sf3d_adapter import probe_sf3d
 from forma.orchestrator.mcp_loader import get_blender_mcp_health
 
 DEFAULT_BLENDER_PATHS = [
@@ -68,6 +69,7 @@ def probe_capabilities() -> dict[str, Any]:
     ai_status = locate_llama_runtime()
     mcp_health = get_blender_mcp_health()
     triposr_status = probe_triposr()
+    sf3d_status = probe_sf3d()
 
     engines = [
         {
@@ -171,6 +173,20 @@ def probe_capabilities() -> dict[str, Any]:
             "reason_code": mcp_health["reason_code"],
             "reason_message": mcp_health["reason_message"],
             "alternatives": ["blender.headless"],
+        },
+        {
+            "id": "ai.image_to_3d.sf3d",
+            "display_name": "Stable Fast 3D (Optional local CPU pack)",
+            "tier": "Experimental",
+            "provider": "Stability AI",
+            "version": "Local upstream pack",
+            "capabilities": ["single_image_ai", "uv_material"],
+            "platforms": ["darwin-arm64"],
+            "license_status": "Review Stability AI Community License before use/distribution",
+            "availability": sf3d_status["availability"],
+            "reason_code": sf3d_status["reason_code"],
+            "reason_message": sf3d_status["reason_message"],
+            "alternatives": ["single_image_ai", "orthographic_hull"],
         },
         {
             "id": "ai.image_to_3d.triposr",

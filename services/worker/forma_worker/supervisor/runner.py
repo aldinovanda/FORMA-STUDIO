@@ -16,6 +16,8 @@ from typing import Any
 from engines.psd.validator.validate_psd import build_layered_psd_mockup
 from engines.reconstruction.generative.triposr_adapter import run_triposr_image_to_mesh, probe_triposr
 from engines.reconstruction.auto_router import choose_route
+from engines.reconstruction.reference_profile import consensus_sides
+from engines.reconstruction.generative.sf3d_adapter import probe_sf3d, run_sf3d
 from engines.ai.llama_adapter.reference_vision import analyze_references_local
 from engines.vision.quality.qc import analyze_photo, evaluate_reference_qa, extract_photo_silhouette_profile
 from engines.reconstruction.visual_hull import build_visual_hull
@@ -428,10 +430,12 @@ class JobSupervisor:
             vision = analyze_references_local([(r["asset_id"], r["path"]) for r in refs], lambda: job_id in self._cancel_flags) if refs and not confirmed else {"status": "skipped", "reason": "Using user-confirmed orthographic views."}
             if job_id in self._cancel_flags:
                 raise InterruptedError("JOB_CANCELED")
-            route = choose_route(refs, confirmed, probe_triposr()["availability"] == "ready", vision)
+            route = choose_route(refs, confirmed, probe_triposr()["availability"] == "ready", vision,
+                                 sf3d_ready=probe_sf3d()["availability"] == "ready", quality=payload.get("quality", "balanced"))
             mode = route["mode"]
             payload["photo_asset_ids"] = route["geometry_ids"]
-            auto_report = {"route": route, "vision": vision, "references": [{"asset_id": r["asset_id"], "qc": r["qc"]} for r in refs], "excluded": excluded}
+            sides = consensus_sides([{"asset_id": r["asset_id"], **r["qc"]["side_observation"]} for r in refs if r["qc"].get("side_observation")])
+            auto_report = {"route": route, "vision": vision, "references": [{"asset_id": r["asset_id"], "qc": r["qc"]} for r in refs], "excluded": excluded, "side_consensus": sides}
             self._update_job(job_id, "running", progress={"stage": "route_selected", "message": route["reason"]})
         if mode == "orthographic_hull":
             views = payload.get("orthographic_views") or {}
@@ -489,8 +493,24 @@ class JobSupervisor:
             photo_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{prow['relpath']}")
 
             self.emit_event(job_id, "job.progress", {"job_id": job_id, "stage": "triposr_ai_3d", "message": "Running local offline TripoSR neural 3D reconstruction"})
-            self._update_job(job_id, "running", progress={"stage": "triposr_ai_3d", "message": "Generating actual geometry with offline TripoSR"})
-            raw_glb = run_triposr_image_to_mesh(photo_fp, staging / "triposr", quality=payload.get("quality", "balanced"), canceled=lambda: job_id in self._cancel_flags)
+            neural_engine = auto_report["route"].get("neural_engine", "triposr") if auto_report else "triposr"
+            cancel = lambda: job_id in self._cancel_flags
+            if neural_engine == "sf3d":
+                self._update_job(job_id, "running", progress={"stage": "sf3d", "message": "Generating mesh and UV material with local Stable Fast 3D"})
+                try:
+                    raw_glb = run_sf3d(photo_fp, staging / "sf3d", payload.get("quality","balanced"), cancel)
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    if probe_triposr()["availability"] != "ready":
+                        raise
+                    reconstruction_notes.append("Stable Fast 3D failed locally; used installed TripoSR instead: " + str(exc)[-300:])
+                    neural_engine = "triposr"
+            if neural_engine == "triposr":
+                self._update_job(job_id, "running", progress={"stage": "triposr_ai_3d", "message": "Generating actual geometry with offline TripoSR"})
+                raw_glb = run_triposr_image_to_mesh(photo_fp, staging / "triposr", quality=payload.get("quality", "balanced"), canceled=cancel)
+            if auto_report:
+                auto_report["actual_neural_engine"] = neural_engine
             if job_id in self._cancel_flags:
                 raise InterruptedError("JOB_CANCELED")
 
@@ -500,6 +520,7 @@ class JobSupervisor:
                 "import_glb_path": str(raw_glb),
                 "adaptive_refinement": auto_report is not None,
                 "radial_reference_evidence": auto_report["references"] if auto_report else [],
+                "reference_side_consensus": auto_report.get("side_consensus") if auto_report else None,
                 "quality": payload.get("quality", "balanced"),
                 "subsurf_level": parametric.get("subsurf_level", 2),
                 "topology_mode": parametric.get("topology_mode", "clean_quad"),
@@ -509,11 +530,16 @@ class JobSupervisor:
             }
             self._update_job(job_id, "running", progress={"stage": "blender_refinement", "message": "Inspecting and refining mesh, exporting BLEND and GLB"})
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
-            engine_used = "ai.image_to_3d.triposr"
+            engine_used = "ai.image_to_3d." + neural_engine
             radial = res.get("radial_reconstruction", {})
             if radial.get("status") == "accepted":
-                engine_used = "reconstruction.radial_profile_from_triposr"
-                reconstruction_notes.append("A new rotational mesh was fitted to both sides of the original neural surface. This is an inferred geometry candidate, not a calibrated match to all photographs.")
+                engine_used = "reconstruction.radial_profile_from_" + neural_engine
+                if radial.get("reference_fit"):
+                    engine_used = "reconstruction.reference_constrained_radial"
+                    reference_ids_used = list(dict.fromkeys(reference_ids_used + radial["reference_fit"]["asset_ids"]))
+                    reconstruction_notes.append("Two matching side references constrain height and outer envelope. Hidden central and underside geometry remains inferred.")
+                else:
+                    reconstruction_notes.append("A new rotational mesh was fitted to both sides of the original neural surface. This is an inferred geometry candidate, not a calibrated match to all photographs.")
                 reconstruction_notes.append("A uniform editable material was estimated from the reference; original appearance and geometry remain in source GLB.")
             elif auto_report is not None:
                 reconstruction_notes.append("Rotational rebuilding not applied: " + radial.get("reason", "not supported"))

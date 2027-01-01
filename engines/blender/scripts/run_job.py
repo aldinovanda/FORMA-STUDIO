@@ -28,6 +28,7 @@ from mathutils.bvhtree import BVHTree
 # Blender launches this file directly; import pure numerical fitting from repo.
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from engines.reconstruction.radial_profile import fit_profile, revolve_profile
+from engines.reconstruction.reference_profile import constrain_profile
 
 MM_TO_M = 0.001
 M_TO_MM = 1000.0
@@ -674,7 +675,7 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
     }
 
 
-def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str, Any]], quality: str, scale_anchor: dict | None) -> dict[str, Any]:
+def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str, Any]], quality: str, scale_anchor: dict | None, side_consensus: dict | None = None) -> dict[str, Any]:
     """Fit actual opposed mesh surfaces, not a predefined model. Conservative gate."""
     import numpy as np
 
@@ -758,12 +759,23 @@ def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str,
     profile = fit_profile(radii, upper, lower, radius)
     if profile["status"] != "accepted":
         return profile
+    # Only use photograph-driven dimension changes when two side views agree.
+    reference_fit = None
+    if side_consensus:
+        constrained = constrain_profile(profile, side_consensus)
+        if constrained:
+            profile = constrained
+            reference_fit = constrained["reference_fit"]
     verts, faces = revolve_profile(profile, segments={"fast": 96, "balanced": 160, "high": 224}.get(quality, 160))
-    # Keep source orientation and location. Do not assume the PCA normal is top.
-    mapped = np.asarray(verts) @ frame.T + origin
-    source_bounds = np.ptp(xyz, axis=0)
-    if np.max(np.abs(np.ptp(mapped, axis=0)-source_bounds))/max(source_bounds) > 0.10:
-        return reject("Candidate bounding dimensions drift too far.")
+    if reference_fit:
+        # Canonical upright orientation is inferred from matching side views.
+        mapped = np.asarray(verts)
+        mapped[:,2] -= mapped[:,2].min()
+    else:
+        mapped = np.asarray(verts) @ frame.T + origin
+        source_bounds = np.ptp(xyz, axis=0)
+        if np.max(np.abs(np.ptp(mapped, axis=0)-source_bounds))/max(source_bounds) > 0.10:
+            return reject("Candidate bounding dimensions drift too far.")
     candidate = bpy.data.meshes.new("FORMA_FittedRadialSurface")
     candidate.from_pydata(mapped.tolist(), [], faces)
     candidate.update()
@@ -784,6 +796,8 @@ def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str,
     for face in candidate.polygons:
         face.use_smooth = True
     obj.data = candidate
+    if reference_fit:
+        obj.location = (0,0,0)
     if mesh.users == 0:
         bpy.data.meshes.remove(mesh)
     obj.name = "FORMA_FittedRotationalSurface"
@@ -792,7 +806,8 @@ def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str,
             "central_opening": profile["central_opening"], "outer_radius_fraction": profile["outer_radius_fraction"],
             "vertices": len(candidate.vertices), "faces": len(candidate.polygons),
             "appearance": "estimated uniform material; no texture recovery",
-            "reason": "Rebuilt from measured opposing neural surfaces and circular reference evidence; not reference-calibrated."}
+            "reference_fit": reference_fit,
+            "reason": "Reference side-envelope constrained and reoriented; hidden surfaces remain inferred." if reference_fit else "Rebuilt from measured opposing neural surfaces and circular reference evidence; not reference-calibrated."}
 
 
 def constrained_refinement(obj: bpy.types.Object, quality: str) -> dict[str, Any]:
@@ -1101,7 +1116,7 @@ def main() -> int:
 
             if adaptive:
                 if len(product_objs) == 1:
-                    radial_report = rebuild_rotational_candidate(obj, spec.get("radial_reference_evidence", []), spec.get("quality", "balanced"), spec.get("scale_anchor"))
+                    radial_report = rebuild_rotational_candidate(obj, spec.get("radial_reference_evidence", []), spec.get("quality", "balanced"), spec.get("scale_anchor"), spec.get("reference_side_consensus"))
                     if radial_report["status"] == "accepted":
                         refinement_reports.append({"object": obj.name, "status": "rebuilt", "reason": radial_report["reason"]})
                         bake_results.append(False)

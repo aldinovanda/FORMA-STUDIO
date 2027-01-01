@@ -85,6 +85,31 @@ def segment_foreground_mask(arr: np.ndarray) -> np.ndarray:
     return binary_fill_holes(raw_mask).astype(bool)
 
 
+def reference_side_observation(image_path: Path) -> dict[str, Any] | None:
+    """Use a low-contrast foreground silhouette on clean studio backgrounds."""
+    from engines.reconstruction.reference_profile import side_observation
+    with Image.open(image_path) as raw:
+        img = ImageOps.exif_transpose(raw).convert("RGBA")
+        img.thumbnail((768,768), Image.Resampling.LANCZOS)
+    a = np.asarray(img)
+    if np.any(a[:,:,3] < 128):
+        return side_observation(a[:,:,3] > 128)
+    rgb = a[:,:,:3].astype(np.float32)
+    border = np.concatenate([rgb[0],rgb[-1],rgb[:,0],rgb[:,-1]])
+    bg = np.median(border,axis=0)
+    noise = float(np.percentile(np.linalg.norm(border-bg,axis=1),75))
+    if noise > 18:
+        return None
+    fg = binary_closing(np.linalg.norm(rgb-bg,axis=2) > max(10.0,noise*1.8),iterations=1)
+    labs,n = label(fg)
+    if n == 0:
+        return None
+    counts = np.bincount(labs.ravel())
+    counts[0] = 0
+    mask = binary_fill_holes(labs == int(np.argmax(counts)))
+    return side_observation(mask)
+
+
 def analyze_photo(image_path: Path, mask_output_path: Path | None = None) -> dict[str, Any]:
     """Run deterministic image QC: EXIF normalize, blur (Laplacian variance), exposure, foreground mask."""
     with Image.open(image_path) as raw:
@@ -185,6 +210,7 @@ def analyze_photo(image_path: Path, mask_output_path: Path | None = None) -> dic
         "foreground_chroma_p90": round(chroma, 4),
         "foreground_high_frequency_fraction": round(high_frequency, 4),
         "foreground_color_srgb": color_hint,
+        "side_observation": reference_side_observation(image_path),
         "category_hint": category_hint,
         "mask_sha256": mask_sha256,
         "warnings": warnings,
@@ -286,7 +312,10 @@ def split_multiview_sheet(image_path: Path, out_dir: Path) -> list[dict[str, Any
     arr = np.asarray(small, dtype=np.float32)
     border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
     bg = np.median(border, axis=0)
-    threshold = max(25.0, float(np.percentile(np.linalg.norm(border - bg, axis=1), 95)) * 1.45)
+    noise = float(np.percentile(np.linalg.norm(border - bg, axis=1), 95))
+    # Bright, uniform backgrounds can hide thin white objects. Lower the
+    # contrast threshold only on low-noise sheets.
+    threshold = max(10.0 if noise < 8.0 else 25.0, noise * 1.45)
     fg = binary_opening(np.linalg.norm(arr - bg, axis=2) > threshold, iterations=2)
 
     labeled, num = label(fg)
@@ -298,7 +327,7 @@ def split_multiview_sheet(image_path: Path, out_dir: Path) -> list[dict[str, Any
     for cid in range(1, num + 1):
         comp = labeled == cid
         area = int(np.sum(comp))
-        if area / total_area < 0.018:
+        if area / total_area < 0.012:
             continue
         ys, xs = np.where(comp)
         y0, y1 = int(ys.min()), int(ys.max()) + 1
@@ -316,7 +345,8 @@ def split_multiview_sheet(image_path: Path, out_dir: Path) -> list[dict[str, Any
     default_roles = ["unknown"] * 8
     out_dir.mkdir(parents=True, exist_ok=True)
     inv = 1.0 / max(scale, 1e-6)
-    pad = int(max(orig_w, orig_h) * 0.03)
+    # Large padding can capture neighboring text labels or another view.
+    pad = max(2, int(max(orig_w, orig_h) * 0.005))
     results: list[dict[str, Any]] = []
 
     with Image.open(image_path) as raw2:
