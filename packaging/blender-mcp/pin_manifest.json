@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "provider": "blender_lab_official",
+  "upstream_url": "https://projects.blender.org/lab/blender_mcp",
+  "version": "1.0.2",
+  "commit_sha": "dbbf836ad4b1025f14a2b3b504c43903f39e0b04",
+  "license": "GPL-3.0-or-later",
+  "server_entry_point": "packaging/blender-mcp/upstream/mcp/blmcp/__init__.py",
+  "addon_path": "packaging/blender-mcp/upstream/addon/blender_mcp_addon",
+  "transport": "stdio_to_local_tcp",
+  "socket_isolation_verified": false,
+  "audit_notes": "Audited upstream v1.0.2 manifest and README on 2027-01-01. Add-on listens on local TCP socket without native token auth; FORMA keeps live mutations blocked_security until OS socket isolation or authenticated wrapper patch is verified."
+}

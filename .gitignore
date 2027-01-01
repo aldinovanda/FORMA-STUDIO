@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node / Web
+node_modules/
+apps/web/dist/
+*.tsbuildinfo
+engines/psd/writer/node_modules/
+
+# Workspace & runtime artifacts (never commit weights or user projects)
+FormaWorkspace/
+.forma_dev_workspace/
+packaging/blender-mcp/upstream/
+engines/reconstruction/generative/triposr/
+tests/golden/phase0_spike/
+tests/golden/triposr_plate_test/
+tests/golden/plate_mask_check.png
+*.gguf
+*.ckpt
+*.onnx
+*.blend1
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# macOS
+.DS_Store

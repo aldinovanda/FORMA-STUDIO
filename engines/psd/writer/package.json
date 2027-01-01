@@ -1,0 +1,9 @@
+{
+  "name": "forma-psd-writer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ag-psd": "28.3.0"
+  }
+}

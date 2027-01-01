@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TRIPOSR_DIR="${ROOT}/engines/reconstruction/generative/triposr"
+if [ ! -d "$TRIPOSR_DIR" ]; then
+  git clone --depth 1 https://github.com/VAST-AI-Research/TripoSR.git "$TRIPOSR_DIR"
+fi
+uv venv --python 3.11 "${TRIPOSR_DIR}/.venv-triposr"
+uv pip install --python "${TRIPOSR_DIR}/.venv-triposr/bin/python" torch torchvision omegaconf einops "transformers==4.46.3" trimesh rembg huggingface-hub pillow scikit-image
+echo "TripoSR isolated runtime installed at ${TRIPOSR_DIR}/.venv-triposr"

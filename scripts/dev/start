@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+HOST="${FORMA_HOST:-127.0.0.1}"
+PORT="${FORMA_PORT:-17860}"
+export PYTHONPATH="${ROOT}:${ROOT}/services/api:${ROOT}/services/worker:${PYTHONPATH:-}"
+echo "Starting FORMA Studio on http://${HOST}:${PORT} (offline loopback only)..."
+exec .venv/bin/uvicorn forma.main:app --host "$HOST" --port "$PORT"
