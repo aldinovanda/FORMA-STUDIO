@@ -6,6 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 interface ModelViewerProps {
   glbUrl: string | null;
   wireframe: boolean;
+  sourceUrl?: string | null;
 }
 type View = "iso" | "front" | "right" | "top";
 interface ViewerContext {
@@ -14,6 +15,7 @@ interface ViewerContext {
   controls: OrbitControls;
   grid: THREE.GridHelper;
   root: THREE.Object3D | null;
+  clayMaterial: THREE.MeshStandardMaterial;
   invalidate: () => void;
   fit: (view: View) => void;
 }
@@ -43,13 +45,17 @@ function setWire(root: THREE.Object3D, enabled: boolean) {
   });
 }
 
-export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
+export function ModelViewer({ glbUrl, wireframe, sourceUrl }: ModelViewerProps) {
   const host = useRef<HTMLDivElement | null>(null);
   const context = useRef<ViewerContext | null>(null);
   const wireRef = useRef(wireframe);
   const [status, setStatus] = useState("No model revision yet");
   const [gridVisible, setGridVisible] = useState(true);
   const [view, setView] = useState<View>("iso");
+  const [clay, setClay] = useState(false);
+  const [showSource, setShowSource] = useState(false);
+  const displayUrl = showSource && sourceUrl ? sourceUrl : glbUrl;
+  useEffect(() => { setShowSource(false); }, [glbUrl]);
 
   useEffect(() => {
     const container = host.current;
@@ -89,8 +95,9 @@ export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
         if (!disposed) renderer.render(scene, camera);
       });
     };
+    const clayMaterial = new THREE.MeshStandardMaterial({ color: 0xb6b6b6, roughness: 0.65, metalness: 0 });
     const ctx: ViewerContext = {
-      scene, camera, controls, grid, root: null, invalidate,
+      scene, camera, controls, grid, root: null, invalidate, clayMaterial,
       fit: (targetView) => {
         const box = ctx.root ? new THREE.Box3().setFromObject(ctx.root) : new THREE.Box3(new THREE.Vector3(-0.1, 0, -0.1), new THREE.Vector3(0.1, 0.2, 0.1));
         const sphere = box.getBoundingSphere(new THREE.Sphere());
@@ -138,6 +145,7 @@ export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
       if (ctx.root) { scene.remove(ctx.root); releaseModel(ctx.root); ctx.root = null; }
       grid.geometry.dispose();
       for (const material of Array.isArray(grid.material) ? grid.material : [grid.material]) material.dispose();
+      clayMaterial.dispose();
       renderer.dispose();
       renderer.domElement.remove();
       context.current = null;
@@ -148,12 +156,12 @@ export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
     const ctx = context.current;
     if (!ctx) return;
     let canceled = false;
-    if (!glbUrl) {
+    if (!displayUrl) {
       setStatus("Generate a model to inspect the local GLB.");
       return;
     }
     setStatus("Loading local model…");
-    new GLTFLoader().load(glbUrl, (gltf) => {
+    new GLTFLoader().load(displayUrl, (gltf) => {
       const root = gltf.scene;
       if (canceled || context.current !== ctx) { releaseModel(root); return; }
       const bounds = new THREE.Box3().setFromObject(root);
@@ -173,7 +181,15 @@ export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
       canceled = true;
       if (ctx.root) { ctx.scene.remove(ctx.root); releaseModel(ctx.root); ctx.root = null; ctx.invalidate(); }
     };
-  }, [glbUrl]);
+  }, [displayUrl]);
+
+  useEffect(() => {
+    const ctx = context.current;
+    if (ctx) {
+      ctx.scene.overrideMaterial = clay && !wireframe ? ctx.clayMaterial : null;
+      ctx.invalidate();
+    }
+  }, [clay, wireframe]);
 
   useEffect(() => {
     wireRef.current = wireframe;
@@ -190,9 +206,11 @@ export function ModelViewer({ glbUrl, wireframe }: ModelViewerProps) {
   return (
     <div className="viewer-wrap">
       <div className="viewer-toolbar">
-        <div className="row"><span className="viewport-label">MODEL / VIEWPORT</span><span className="tier-tag">{wireframe ? "Wireframe" : "Solid"}</span></div>
+        <div className="row"><span className="viewport-label">MODEL / VIEWPORT</span><span className="tier-tag">{wireframe ? "Wireframe" : clay ? "Clay" : "Material"}</span></div>
         <div className="row">
           {(["iso", "front", "right", "top"] as const).map((v) => <button key={v} type="button" className={`view-control ${view === v ? "selected" : ""}`} onClick={() => selectView(v)} aria-pressed={view === v}>{v === "iso" ? "3/4" : v}</button>)}
+          <button type="button" className={`view-control ${clay ? "selected" : ""}`} onClick={() => setClay(v => !v)} aria-pressed={clay}>Clay</button>
+          {sourceUrl && <button type="button" className={`view-control ${showSource ? "selected" : ""}`} onClick={() => setShowSource(v => !v)} aria-pressed={showSource}>{showSource ? "Original mesh" : "Refined mesh"}</button>}
           <button type="button" className="view-control" onClick={() => context.current?.fit(view)}>Fit</button>
           <button type="button" className={`view-control ${gridVisible ? "selected" : ""}`} onClick={() => setGridVisible((v) => !v)} aria-pressed={gridVisible}>Grid</button>
         </div>

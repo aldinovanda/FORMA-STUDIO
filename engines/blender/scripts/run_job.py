@@ -23,6 +23,11 @@ from typing import Any
 import bpy
 import bmesh
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+
+# Blender launches this file directly; import pure numerical fitting from repo.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from engines.reconstruction.radial_profile import fit_profile, revolve_profile
 
 MM_TO_M = 0.001
 M_TO_MM = 1000.0
@@ -669,6 +674,127 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
     }
 
 
+def rebuild_rotational_candidate(obj: bpy.types.Object, evidence: list[dict[str, Any]], quality: str, scale_anchor: dict | None) -> dict[str, Any]:
+    """Fit actual opposed mesh surfaces, not a predefined model. Conservative gate."""
+    import numpy as np
+
+    def reject(reason, **extra):
+        return {"status": "rejected", "reason": reason, **extra}
+
+    # A colored/decorated reference must not silently lose its appearance.
+    # This conservative initial route is restricted to plain, low-chroma objects.
+    usable = [r["qc"] for r in evidence if r["qc"].get("mask") == "ok"]
+    round_refs = [q for q in usable if q.get("circular_footprint_iou", 0) >= 0.86
+                  and 0.82 <= q.get("aspect_ratio_hw", 0) <= 1.22]
+    if not round_refs:
+        return reject("No clear near-circular reference footprint.")
+    if any(q.get("foreground_chroma_p90", 1) > 0.16 or q.get("foreground_high_frequency_fraction", 1) > 0.08 for q in usable):
+        return reject("Reference appearance may contain non-uniform detail; preserve source material.")
+    if scale_anchor:
+        return reject("Measured scale needs separate fitting validation; preserve measured geometry.")
+    mesh = obj.data
+    if not 100 <= len(mesh.vertices) <= 600_000:
+        return reject("Source mesh outside fitting budget.")
+    xyz = np.array([v.co[:] for v in mesh.vertices], dtype=np.float64)
+    if not np.isfinite(xyz).all():
+        return reject("Invalid source coordinates.")
+    # Thin-axis PCA is a candidate only. Circularity is independently tested in
+    # angular sectors. Long/tall objects use their original reconstruction.
+    origin = xyz.mean(axis=0)
+    _, axes = np.linalg.eigh(np.cov((xyz-origin).T))
+    local = (xyz-origin) @ axes
+    lo, hi = np.percentile(local, [0.2, 99.8], axis=0)
+    ext = hi-lo
+    if ext[1] <= 0 or ext[2] <= 0 or ext[0] / max(ext[1], ext[2]) > 0.48 or min(ext[1:])/max(ext[1:]) < 0.82:
+        return reject("Mesh is not a thin, near-circular rotational candidate.")
+    center = (lo+hi)/2
+    origin = origin + axes @ center
+    local -= center
+    # right-handed frame: X,Y radial directions, Z axis of revolution
+    frame = np.column_stack([axes[:, 1], axes[:, 2], axes[:, 0]])
+    if np.linalg.det(frame) < 0:
+        frame[:, 1] *= -1
+    points = (xyz-origin) @ frame
+    angle = (np.arctan2(points[:, 1], points[:, 0]) + 2*np.pi) % (2*np.pi)
+    radial = np.hypot(points[:, 0], points[:, 1])
+    sector = np.floor(angle/(2*np.pi)*32).astype(int) % 32
+    maxima = [np.percentile(radial[sector == i], 98) for i in range(32) if np.count_nonzero(sector == i) >= 5]
+    if len(maxima) < 30:
+        return reject("Insufficient angular outline coverage.")
+    radius = float(np.median(maxima))
+    if radius <= 1e-6 or np.percentile(np.abs(np.asarray(maxima)-radius), 90)/radius > 0.075:
+        return reject("Angular outline is asymmetric.")
+    # Avoid removing legitimate disconnected components.
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    seen = set()
+    if bm.verts:
+        pending = [next(iter(bm.verts))]
+        while pending:
+            v = pending.pop()
+            if v in seen:
+                continue
+            seen.add(v)
+            pending.extend(e.other_vert(v) for e in v.link_edges if e.other_vert(v) not in seen)
+    single_component = len(seen) == len(bm.verts)
+    bm.free()
+    if not single_component:
+        return reject("Multiple connected components must be preserved.")
+    mesh.calc_loop_triangles()
+    tree = BVHTree.FromPolygons([Vector(v) for v in points], [tuple(t.vertices) for t in mesh.loop_triangles], all_triangles=True)
+    nr = {"fast": 48, "balanced": 80, "high": 112}.get(quality, 80)
+    radii = np.linspace(0.0, radius*0.985, nr)
+    angles = np.arange(64)*2*np.pi/64
+    upper = np.full((nr, 64), np.nan)
+    lower = np.full((nr, 64), np.nan)
+    zmax, zmin = float(points[:, 2].max()+radius), float(points[:, 2].min()-radius)
+    for i, r in enumerate(radii):
+        for j, a in enumerate(angles):
+            x, y = float(r*np.cos(a)), float(r*np.sin(a))
+            u = tree.ray_cast(Vector((x, y, zmax)), Vector((0, 0, -1)))[0]
+            l = tree.ray_cast(Vector((x, y, zmin)), Vector((0, 0, 1)))[0]
+            if u is not None and l is not None:
+                upper[i, j], lower[i, j] = u.z, l.z
+    profile = fit_profile(radii, upper, lower, radius)
+    if profile["status"] != "accepted":
+        return profile
+    verts, faces = revolve_profile(profile, segments={"fast": 96, "balanced": 160, "high": 224}.get(quality, 160))
+    # Keep source orientation and location. Do not assume the PCA normal is top.
+    mapped = np.asarray(verts) @ frame.T + origin
+    source_bounds = np.ptp(xyz, axis=0)
+    if np.max(np.abs(np.ptp(mapped, axis=0)-source_bounds))/max(source_bounds) > 0.10:
+        return reject("Candidate bounding dimensions drift too far.")
+    candidate = bpy.data.meshes.new("FORMA_FittedRadialSurface")
+    candidate.from_pydata(mapped.tolist(), [], faces)
+    candidate.update()
+    check = bmesh.new()
+    check.from_mesh(candidate)
+    bmesh.ops.recalc_face_normals(check, faces=check.faces)
+    valid = all(e.is_manifold for e in check.edges) and all(face.calc_area() > 1e-14 for face in check.faces)
+    if valid:
+        check.to_mesh(candidate)
+    check.free()
+    if not valid:
+        bpy.data.meshes.remove(candidate)
+        return reject("Candidate topology validation failed.")
+    colors = [q["foreground_color_srgb"] for q in round_refs if q.get("foreground_color_srgb")]
+    srgb = np.median(colors, axis=0) if colors else np.array([0.82, 0.82, 0.82])
+    linear = np.where(srgb <= 0.04045, srgb/12.92, ((srgb+0.055)/1.055)**2.4)
+    candidate.materials.append(create_material("FORMA estimated uniform material", base_color=tuple(linear.tolist()+[1.0]), roughness=0.42))
+    for face in candidate.polygons:
+        face.use_smooth = True
+    obj.data = candidate
+    if mesh.users == 0:
+        bpy.data.meshes.remove(mesh)
+    obj.name = "FORMA_FittedRotationalSurface"
+    return {"status": "accepted", "method": "opposed_surface_radial_fit", "reference_count": len(round_refs),
+            "angular_residual": profile["angular_residual"], "fit_residual": profile["fit_residual"],
+            "central_opening": profile["central_opening"], "outer_radius_fraction": profile["outer_radius_fraction"],
+            "vertices": len(candidate.vertices), "faces": len(candidate.polygons),
+            "appearance": "estimated uniform material; no texture recovery",
+            "reason": "Rebuilt from measured opposing neural surfaces and circular reference evidence; not reference-calibrated."}
+
+
 def constrained_refinement(obj: bpy.types.Object, quality: str) -> dict[str, Any]:
     """Bounded local smoothing; protect open boundaries and sharp dihedral edges.
     Reject candidate if bounds drift or topology degenerates. Not reference-aligned QA.
@@ -948,6 +1074,7 @@ def main() -> int:
         bake_results: list[bool] = []
         refinement_reports = []
         adaptive = bool(spec.get("adaptive_refinement"))
+        radial_report = {"status": "skipped", "reason": "Requires automatic mode and a single mesh."}
 
         for obj in product_objs:
             obj.location.x -= mid_x
@@ -973,6 +1100,13 @@ def main() -> int:
             color_attr_name = obj.data.color_attributes[0].name if obj.data.color_attributes else None
 
             if adaptive:
+                if len(product_objs) == 1:
+                    radial_report = rebuild_rotational_candidate(obj, spec.get("radial_reference_evidence", []), spec.get("quality", "balanced"), spec.get("scale_anchor"))
+                    if radial_report["status"] == "accepted":
+                        refinement_reports.append({"object": obj.name, "status": "rebuilt", "reason": radial_report["reason"]})
+                        bake_results.append(False)
+                        clean_objs.append(obj)
+                        continue
                 # Preserve imported topology, texture and intentional openings by
                 # default. Avoid voxel remesh on uncertain arbitrary geometry.
                 report = constrained_refinement(obj, spec.get("quality", "balanced"))
@@ -1193,6 +1327,7 @@ def main() -> int:
         "uv_unwrapped": metrics["uv_present"],
         "cycles_baked": action == "import_glb_and_render" and bool(bake_results) and all(bake_results),
         "adaptive_refinement": refinement_reports if action == "import_glb_and_render" else [],
+        "radial_reconstruction": radial_report if action == "import_glb_and_render" else {"status": "skipped", "reason": "Not a neural mesh import."},
     }
     result_path = Path(spec.get("result_path", out_dir / "result.json")).resolve()
     result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")

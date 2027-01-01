@@ -1,0 +1,9 @@
+# ADR-011 — Structure-based rotational mesh rebuilding
+
+Status: experimental implementation; Blender runtime and real-reference regression pending.
+
+Automatic mode can now attempt a different geometry representation for thin rotational solids. It uses a measured circular silhouette footprint from input images, near-circular radial outline and thin-axis PCA from the source neural mesh, then ray-casts opposing surfaces at angular/radial samples. It fits median cross-sections of each side and revolves them into a new shared-vertex mesh. The upper and lower surfaces are independent; an observed central opening is retained. Source bounds, angular support, residual and manifold topology are checked before replacing the candidate. If gates fail the original generic adaptive path remains, with the rejection reason visible.
+
+This is not a dedicated plate template. It is limited to single-component, near-circular, thin objects with unmeasured scale and low-chroma, low-frequency reference appearance. It does not recover cavities invisible in source data or guarantee exact reference geometry. It is not calibrated multi-view fitting, and texture recovery is not implemented. Material is an editable uniform estimate, original GLB is retained. Asymmetric, colored, multi-component and poorly observed objects use the existing path; further structured reconstruction methods are still needed.
+
+The Model workspace now provides Clay and original/refined switching for geometry diagnosis. Generate a NEW revision in Automatic mode to exercise this route; opening an existing revision cannot update its mesh. Review the geometry rebuilding status and rejection reason. Compare the Clay views and source GLB in Blender. Test a disc, shallow concave rotational object, annular washer and an asymmetric object; do not claim acceptance based on a single plate. Synthetic numerical tests do not prove native Blender execution or fidelity to actual photos.

@@ -499,6 +499,7 @@ class JobSupervisor:
                 "action": "import_glb_and_render",
                 "import_glb_path": str(raw_glb),
                 "adaptive_refinement": auto_report is not None,
+                "radial_reference_evidence": auto_report["references"] if auto_report else [],
                 "quality": payload.get("quality", "balanced"),
                 "subsurf_level": parametric.get("subsurf_level", 2),
                 "topology_mode": parametric.get("topology_mode", "clean_quad"),
@@ -509,6 +510,13 @@ class JobSupervisor:
             self._update_job(job_id, "running", progress={"stage": "blender_refinement", "message": "Inspecting and refining mesh, exporting BLEND and GLB"})
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
             engine_used = "ai.image_to_3d.triposr"
+            radial = res.get("radial_reconstruction", {})
+            if radial.get("status") == "accepted":
+                engine_used = "reconstruction.radial_profile_from_triposr"
+                reconstruction_notes.append("A new rotational mesh was fitted to both sides of the original neural surface. This is an inferred geometry candidate, not a calibrated match to all photographs.")
+                reconstruction_notes.append("A uniform editable material was estimated from the reference; original appearance and geometry remain in source GLB.")
+            elif auto_report is not None:
+                reconstruction_notes.append("Rotational rebuilding not applied: " + radial.get("reason", "not supported"))
         else:
             # If photo_fit mode is selected, extract real silhouette contour & front texture from the uploaded photo
             photo_fit_extra: dict[str, Any] = {}

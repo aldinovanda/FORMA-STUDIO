@@ -40,6 +40,7 @@ interface RevisionQc {
   reference_qa?: ReferenceQa;
   reference_asset_ids_used?: string[];
   source_glb_asset_id?: string;
+  radial_reconstruction?: { status: string; reason: string; method?: string; fit_residual?: number; central_opening?: boolean; appearance?: string };
   automatic_analysis?: { route: { mode: string; reason: string; requires_review?: boolean }; vision: { status: string; object_description?: string; geometry_notes?: string; material_hint?: string; uncertainty?: string; reason?: string }; references: Array<{asset_id: string}>; excluded: Array<{asset_id: string; reason: string}> };
   adaptive_refinement?: Array<{object: string; status: string; passes?: number; protected_vertices?: number; reason?: string}>;
   reconstruction_notes?: string[];
@@ -1208,7 +1209,7 @@ export function App() {
                 )}
               </div>
             </div>
-            <ModelViewer glbUrl={glbUrl} wireframe={wireframe} />
+            <ModelViewer glbUrl={glbUrl} wireframe={wireframe} sourceUrl={activeRevQc.source_glb_asset_id ? `/api/v1/assets/${activeRevQc.source_glb_asset_id}/content` : null} />
             {activeRevision && (
               <section className="card-subtle model-report">
                 <div className="between"><strong>Reconstruction report</strong><span className="tier-tag">{activeRevision.engine_id}</span></div>
@@ -1231,6 +1232,14 @@ export function App() {
                     {activeRevQc.automatic_analysis.vision.uncertainty && <p className="engine-meta">{activeRevQc.automatic_analysis.vision.uncertainty}</p>}
                     {activeRevQc.automatic_analysis.route.requires_review && <p className="engine-note">Foreground mask needs review.</p>}
                     {activeRevQc.automatic_analysis.vision.reason && <p className="engine-meta">{activeRevQc.automatic_analysis.vision.reason}</p>}
+                  </div>
+                )}
+                {activeRevQc.radial_reconstruction && (
+                  <div className="reference-picker">
+                    <strong>Geometry rebuilding · {activeRevQc.radial_reconstruction.status}</strong>
+                    <p className="engine-meta">{activeRevQc.radial_reconstruction.reason}</p>
+                    {activeRevQc.radial_reconstruction.appearance && <p className="engine-meta">{activeRevQc.radial_reconstruction.appearance}</p>}
+                    {activeRevQc.radial_reconstruction.fit_residual !== undefined && <p className="engine-meta">Source-surface residual (relative radius): {(activeRevQc.radial_reconstruction.fit_residual * 100).toFixed(2)}%. Not reference accuracy.</p>}
                   </div>
                 )}
                 {activeRevQc.adaptive_refinement?.map((r, i) => <p key={i} className="engine-meta">{r.object}: refinement {r.status} · {r.passes ?? 0} passes · {r.protected_vertices ?? 0} protected vertices {r.reason ?? ""}</p>)}

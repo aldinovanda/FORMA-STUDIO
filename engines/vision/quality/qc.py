@@ -134,7 +134,26 @@ def analyze_photo(image_path: Path, mask_output_path: Path | None = None) -> dic
     else:
         aspect = height / max(width, 1)
 
-    # Aspect ratio describes a silhouette, not a semantic object class.
+    # A round projected silhouette is evidence, not proof of 3D symmetry.
+    # Filled mask is used only for footprint measurement, never to close geometry.
+    circular_footprint = 0.0
+    chroma = 1.0
+    high_frequency = 1.0
+    color_hint = None
+    if len(xs) > 100 and len(ys) > 100:
+        cropped = mask_bool[ys.min():ys.max()+1, xs.min():xs.max()+1]
+        ch, cw = cropped.shape
+        yy, xx = np.ogrid[:ch, :cw]
+        disk = ((xx-(cw-1)/2)/max(cw/2, 1))**2 + ((yy-(ch-1)/2)/max(ch/2, 1))**2 <= 1
+        filled = binary_fill_holes(cropped)
+        circular_footprint = float(np.count_nonzero(disk & filled) / max(np.count_nonzero(disk | filled), 1))
+        colors = arr[mask_bool] / 255.0
+        chroma = float(np.percentile(np.ptp(colors, axis=1), 90))
+        interior = mask_bool.copy()
+        interior[1:-1, 1:-1] &= mask_bool[:-2, 1:-1] & mask_bool[2:, 1:-1] & mask_bool[1:-1, :-2] & mask_bool[1:-1, 2:]
+        values = np.abs(lap[interior[1:-1, 1:-1]])
+        high_frequency = float(np.mean(values > 22)) if len(values) else 1.0
+        color_hint = np.percentile(colors, 65, axis=0).tolist()
     category_hint = "unknown"
 
     mask_sha256: str | None = None
@@ -162,6 +181,10 @@ def analyze_photo(image_path: Path, mask_output_path: Path | None = None) -> dic
         "foreground_coverage": round(coverage, 3),
         "mask": mask_status,
         "aspect_ratio_hw": round(aspect, 3),
+        "circular_footprint_iou": round(circular_footprint, 4),
+        "foreground_chroma_p90": round(chroma, 4),
+        "foreground_high_frequency_fraction": round(high_frequency, 4),
+        "foreground_color_srgb": color_hint,
         "category_hint": category_hint,
         "mask_sha256": mask_sha256,
         "warnings": warnings,
