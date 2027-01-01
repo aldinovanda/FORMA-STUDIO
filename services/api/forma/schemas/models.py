@@ -59,6 +59,7 @@ ReconMode = Literal[
     "photogrammetry",
     "single_image_ai",
     "multi_view_ai",
+    "orthographic_hull",
 ]
 FidelityMode = Literal["layered_psd", "native_smart_object", "flat_png"]
 
@@ -148,6 +149,7 @@ class AnalysisRequest(StrictModel):
 class ReconstructionRequest(StrictModel):
     mode: ReconMode = "parametric"
     photo_asset_ids: list[str] = Field(default_factory=list, max_length=12)
+    orthographic_views: dict[Literal["front", "right", "top"], str] = Field(default_factory=dict)
     object_category: Literal["box", "can", "bottle", "jar", "tube", "custom", "photo_fit", "unknown"] = "bottle"
     scale_anchor: ScaleAnchor | None = None
     parametric: ParametricSpec | None = None

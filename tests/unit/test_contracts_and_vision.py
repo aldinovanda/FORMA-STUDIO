@@ -73,7 +73,7 @@ def test_vision_qc_generates_mask_and_metrics(tmp_path: Path) -> None:
     assert mask_path.is_file()
     assert qc["width"] == 240
     assert qc["height"] == 360
-    assert qc["category_hint"] == "bottle"
+    assert qc["category_hint"] == "unknown"
     assert qc["mask"] == "ok"
     assert qc["mask_sha256"] is not None
 
@@ -89,7 +89,7 @@ def test_multiview_sheet_splitter_and_reference_qa(tmp_path: Path) -> None:
 
     splits = split_multiview_sheet(sheet_path, tmp_path / "splits")
     assert len(splits) >= 2
-    assert splits[0]["role"] == "front"
+    assert all(split["role"] == "unknown" for split in splits)
 
     # Reference QA against identical image should PASS with high IoU & color match
     qa = evaluate_reference_qa(Path(splits[0]["path"]), Path(splits[0]["path"]))

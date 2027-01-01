@@ -16,6 +16,7 @@ from typing import Any
 from engines.psd.validator.validate_psd import build_layered_psd_mockup
 from engines.reconstruction.generative.triposr_adapter import run_triposr_image_to_mesh
 from engines.vision.quality.qc import analyze_photo, evaluate_reference_qa, extract_photo_silhouette_profile
+from engines.reconstruction.visual_hull import build_visual_hull
 from forma.auth.security import safe_resolve_within
 from forma.db.database import Database, utc_now
 from forma_worker.registry.capabilities import find_blender_binary
@@ -197,6 +198,10 @@ class JobSupervisor:
                     code = "PSD_VALIDATION_FAILED"
                 elif "REVISION_CONFLICT" in msg:
                     code = "REVISION_CONFLICT"
+                elif "INVALID_INPUT" in msg:
+                    code = "INVALID_INPUT"
+                elif "PHOTO_QC_FAILED" in msg:
+                    code = "PHOTO_QC_FAILED"
                 self._update_job(
                     job_id,
                     "failed",
@@ -245,7 +250,7 @@ class JobSupervisor:
                 role="mask",
             )
 
-            role = roles.get(asset_id, "front" if idx == 0 else "unknown")
+            role = roles.get(asset_id, "unknown")
             now = utc_now()
             with self.db.transaction() as conn:
                 existing = conn.execute(
@@ -270,18 +275,18 @@ class JobSupervisor:
                 {"job_id": job_id, "stage": "photo_qc", "completed_units": idx + 1, "total_units": len(photo_ids)},
             )
 
-        category = max(set(hints), key=hints.count) if hints else "bottle"
+        category = "unknown"
         observed_roles = {v["role"] for v in views_out}
-        missing_views = [r for r in ("front", "side", "back", "top") if r not in observed_roles]
+        missing_views = [r for r in ("front", "right", "back", "top") if r not in observed_roles]
         summary = {
             "schema_version": 1,
             "category": category,
-            "confidence": 0.72,
+            "confidence": 0.0,
             "views": views_out,
             "dimensions": {"source": "estimated", "height_mm": None, "width_mm": None},
-            "material_hint": "matte_plastic",
+            "material_hint": "unknown",
             "recommended_mode": "parametric",
-            "uncertainties": ["Dimensions are estimated until a user scale anchor is entered."],
+            "uncertainties": ["Object category and material are unverified.", "Dimensions are relative until a user scale anchor is entered."],
             "missing_views": missing_views,
             "requires_user_input": True,
         }
@@ -330,7 +335,15 @@ class JobSupervisor:
             start_new_session=True,
         )
         self._active_procs[job_id] = proc
-        stdout, stderr = proc.communicate(timeout=180)
+        try:
+            stdout, stderr = proc.communicate(timeout=180)
+        except subprocess.TimeoutExpired as exc:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            raise RuntimeError("Blender worker timed out and was terminated.") from exc
         if job_id in self._cancel_flags:
             raise InterruptedError("JOB_CANCELED")
         if proc.returncode != 0 or not result_path.is_file():
@@ -373,8 +386,41 @@ class JobSupervisor:
 
         artwork_path = self._resolve_artwork_path(project_id, parametric.get("artwork_asset_id"))
 
-        # Handle neural Single-Image AI 3D (TripoSR) mode
-        if payload.get("mode") == "single_image_ai":
+        reference_ids_used: list[str] = []
+        reconstruction_notes: list[str] = []
+        mode = payload.get("mode", "parametric")
+        if mode == "orthographic_hull":
+            views = payload.get("orthographic_views") or {}
+            if set(views) != {"front", "right", "top"} or len(set(views.values())) != 3:
+                raise ValueError("INVALID_INPUT: select three distinct orthographic front, right and top views.")
+            view_paths = {}
+            for role, asset_id in views.items():
+                with self.db.transaction() as conn:
+                    row = conn.execute(
+                        "SELECT relpath FROM assets WHERE id=? AND project_id=? AND kind='photo'",
+                        (asset_id, project_id),
+                    ).fetchone()
+                if not row:
+                    raise ValueError("INVALID_INPUT: orthographic reference not found in this project.")
+                view_paths[role] = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{row['relpath']}")
+            self.emit_event(job_id, "job.progress", {"job_id": job_id, "stage": "visual_hull", "message": "Intersecting three orthographic silhouettes"})
+            hull = build_visual_hull(view_paths, staging / "hull.json", quality=payload.get("quality", "balanced"))
+            reference_ids_used = [views[role] for role in ("front", "right", "top")]
+            reconstruction_notes = hull["limitations"]
+            parametric["scale_source"] = "user_measurement" if anchor else "relative"
+            blender_spec = {
+                "action": "import_hull_and_render",
+                "hull_path": str(staging / "hull.json"),
+                "scale_anchor": anchor,
+                "material": parametric.get("material", {}),
+                "topology_mode": "raw_subsurf",
+                "subsurf_level": 0,
+                "studio": {"preset": "studio_softbox", "camera_angle": "three_quarter", "resolution": [512, 512]},
+            }
+            res = self._run_blender_subprocess(job_id, blender_spec, staging)
+            res["hull_metrics"] = {k: v for k, v in hull.items() if k != "limitations"}
+            engine_used = "reconstruction.orthographic_hull"
+        elif mode == "single_image_ai":
             photo_ids = payload.get("photo_asset_ids") or []
             if not photo_ids:
                 with self.db.transaction() as conn:
@@ -386,12 +432,16 @@ class JobSupervisor:
                         photo_ids = [prow["id"]]
             if not photo_ids:
                 raise ValueError("INVALID_INPUT: upload at least one product photo before running TripoSR AI 3D.")
+            primary_id = photo_ids[0]
             with self.db.transaction() as conn:
                 prow = conn.execute(
-                    "SELECT relpath FROM assets WHERE id=? AND project_id=?", (photo_ids[0], project_id)
+                    "SELECT relpath FROM assets WHERE id=? AND project_id=? AND kind='photo'", (primary_id, project_id)
                 ).fetchone()
             if not prow:
                 raise ValueError("INVALID_INPUT: photo asset not found in project.")
+            reference_ids_used = [primary_id]
+            reconstruction_notes = ["Single-image inference; other uploaded views are not fused. Unseen geometry is inferred."]
+            parametric["scale_source"] = "user_measurement" if anchor else "relative"
             photo_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{prow['relpath']}")
 
             self.emit_event(job_id, "job.progress", {"job_id": job_id, "stage": "triposr_ai_3d", "message": "Running local offline TripoSR neural 3D reconstruction"})
@@ -403,7 +453,8 @@ class JobSupervisor:
                 "import_glb_path": str(raw_glb),
                 "subsurf_level": parametric.get("subsurf_level", 2),
                 "topology_mode": parametric.get("topology_mode", "clean_quad"),
-                "dimensions_mm": parametric.get("dimensions_mm", {"height_mm": 180.0}),
+                "scale_anchor": anchor,
+                "material": parametric.get("material", {}),
                 "studio": {"preset": "studio_softbox", "camera_angle": "three_quarter", "resolution": [512, 512]},
             }
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
@@ -428,6 +479,8 @@ class JobSupervisor:
                         ).fetchone()
                     if prow:
                         photo_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{prow['relpath']}")
+                        reference_ids_used = [photo_ids[0]]
+                        reconstruction_notes = ["Single silhouette extrusion/lathe approximation; unseen geometry is inferred."]
                         extracted = extract_photo_silhouette_profile(photo_fp, cropped_texture_out=staging / "cropped_front.png")
                         photo_fit_extra = {
                             "profile_rz_norm": extracted["profile_rz_norm"],
@@ -453,6 +506,9 @@ class JobSupervisor:
             }
             res = self._run_blender_subprocess(job_id, blender_spec, staging)
             engine_used = "blender.headless"
+        res["reference_asset_ids_used"] = reference_ids_used
+        res["reconstruction_notes"] = reconstruction_notes
+        res["scale_source"] = parametric.get("scale_source", "estimated")
         metrics = res["geometry_metrics"]
         if metrics.get("has_nan") or metrics.get("vertex_count", 0) <= 0:
             raise ValueError("ARTIFACT_INVALID: invalid geometry metrics from Blender")
@@ -493,7 +549,7 @@ class JobSupervisor:
                 role="preview_png",
             )
             # Run honest Visual Reference QA against primary uploaded photo if present
-            ref_ids = payload.get("photo_asset_ids") or []
+            ref_ids = reference_ids_used or payload.get("photo_asset_ids") or []
             if ref_ids:
                 with self.db.transaction() as conn:
                     rrow = conn.execute(
@@ -501,10 +557,12 @@ class JobSupervisor:
                     ).fetchone()
                 if rrow:
                     ref_fp = safe_resolve_within(self.workspace_root, f"projects/{project_id}/{rrow['relpath']}")
-                    res["reference_qa"] = evaluate_reference_qa(ref_fp, Path(res["artifacts"]["beauty_png"]))
-                    res["retopo_quad"] = parametric.get("topology_mode", "clean_quad") == "clean_quad"
-                    res["uv_unwrapped"] = True
-                    res["cycles_baked"] = parametric.get("topology_mode", "clean_quad") == "clean_quad"
+                    qa = evaluate_reference_qa(ref_fp, Path(res["artifacts"]["beauty_png"]))
+                    qa["camera_aligned"] = False
+                    if qa.get("available"):
+                        qa["verdict"] = "NEEDS_REVIEW"
+                        qa["summary"] = "Unaligned reference comparison only; inspect matched views in Blender."
+                    res["reference_qa"] = qa
 
         now = utc_now()
         parent_id = payload.get("expected_revision_id")

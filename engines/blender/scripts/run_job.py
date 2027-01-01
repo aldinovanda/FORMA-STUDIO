@@ -618,6 +618,7 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
     total_faces = 0
     has_nan = False
     uv_ok = True
+    non_manifold_edges = boundary_edges = degenerate_faces = 0
 
     for obj in objs:
         if obj.type != "MESH":
@@ -625,6 +626,13 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
         mesh = obj.data
         total_verts += len(mesh.vertices)
         total_faces += len(mesh.polygons)
+        has_nan = has_nan or any(not math.isfinite(c) for vert in mesh.vertices for c in vert.co)
+        bm = bmesh.new()
+        bm.from_mesh(mesh)
+        non_manifold_edges += sum(not edge.is_manifold for edge in bm.edges)
+        boundary_edges += sum(edge.is_boundary for edge in bm.edges)
+        degenerate_faces += sum(face.calc_area() <= 1e-14 for face in bm.faces)
+        bm.free()
         if not mesh.uv_layers:
             uv_ok = False
         for corner in obj.bound_box:
@@ -644,6 +652,9 @@ def compute_geometry_metrics(objs: list[bpy.types.Object]) -> dict[str, Any]:
         "face_count": total_faces,
         "has_nan": has_nan,
         "uv_present": uv_ok,
+        "non_manifold_edges": non_manifold_edges,
+        "boundary_edges": boundary_edges,
+        "degenerate_faces": degenerate_faces,
         "bbox_mm": {
             "width_mm": round(size_m.x * M_TO_MM, 3),
             "depth_mm": round(size_m.y * M_TO_MM, 3),
@@ -814,7 +825,33 @@ def main() -> int:
         result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")
         return 0
 
-    if action == "import_glb_and_render":
+    if action == "import_hull_and_render":
+        hull = json.loads(Path(spec["hull_path"]).read_text(encoding="utf-8"))
+        mesh = bpy.data.meshes.new("FORMA_OrthographicHull")
+        mesh.from_pydata(hull["vertices"], [], hull["faces"])
+        mesh.update()
+        obj = bpy.data.objects.new("Orthographic Hull (Approximate)", mesh)
+        col = ensure_collection("FORMA_Product")
+        link_object(obj, col)
+        # Apply an explicit scale anchor, or keep the relative workspace scale.
+        anchor = spec.get("scale_anchor")
+        if anchor:
+            dims = compute_geometry_metrics([obj])["bbox_mm"]
+            key = {"height": "height_mm", "width": "width_mm", "depth": "depth_mm"}.get(anchor["dimension"])
+            actual = dims[key] if key else max(dims["width_mm"], dims["depth_mm"])
+            factor = float(anchor["value_mm"]) / max(actual, 1e-6)
+            obj.scale = (factor,) * 3
+        bpy.context.view_layer.update()
+        # Gentle non-destructive voxel-surface smoothing, not a claim of retopology.
+        smooth = obj.modifiers.new("FORMA_HullSmooth", "SMOOTH")
+        smooth.factor = 0.35
+        smooth.iterations = 2
+        for poly in mesh.polygons:
+            poly.use_smooth = True
+        mat = spec.get("material") or {}
+        obj.data.materials.append(create_material("Hull neutral material", base_color=tuple(mat.get("base_color_srgb", [0.88, 0.89, 0.91, 1])), roughness=float(mat.get("roughness", 0.5))))
+        product_objs, materials, uv_slots = [obj], ["Hull neutral material"], []
+    elif action == "import_glb_and_render":
         import_glb_path = spec["import_glb_path"]
         bpy.ops.import_scene.gltf(filepath=import_glb_path)
         col = ensure_collection("FORMA_Product")
@@ -826,9 +863,15 @@ def main() -> int:
 
         # Normalize scale to requested height_mm and ground at Z=0
         raw_metrics = compute_geometry_metrics(product_objs)
-        target_h_mm = _dim(spec.get("dimensions_mm", {}), "height_mm", 180.0)
-        cur_h_mm = max(raw_metrics["bbox_mm"]["height_mm"], 1e-3)
-        scale_factor = target_h_mm / cur_h_mm
+        dims = raw_metrics["bbox_mm"]
+        anchor = spec.get("scale_anchor")
+        if anchor:
+            key = {"height": "height_mm", "width": "width_mm", "depth": "depth_mm"}.get(anchor["dimension"])
+            actual = dims[key] if key else max(dims["width_mm"], dims["depth_mm"])
+            scale_factor = float(anchor["value_mm"]) / max(actual, 1e-3)
+        else:
+            # Relative scale: normalize longest dimension for studio viewing, not physical measurement.
+            scale_factor = 180.0 / max(max(dims.values()), 1e-3)
         for obj in product_objs:
             obj.scale = (obj.scale.x * scale_factor, obj.scale.y * scale_factor, obj.scale.z * scale_factor)
         bpy.context.view_layer.update()
@@ -840,6 +883,7 @@ def main() -> int:
         subsurf_level = max(0, min(3, int(spec.get("subsurf_level", 2))))
         topology_mode = spec.get("topology_mode", "clean_quad")
         clean_objs: list[bpy.types.Object] = []
+        bake_results: list[bool] = []
 
         for obj in product_objs:
             obj.location.x -= mid_x
@@ -856,7 +900,8 @@ def main() -> int:
             # Weld vertices & clean normals
             bm = bmesh.new()
             bm.from_mesh(obj.data)
-            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0.00025)
+            max_dim = max(obj.dimensions.x, obj.dimensions.y, obj.dimensions.z, 1e-6)
+            bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=min(0.0001, max_dim * 0.00015))
             bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
             bm.to_mesh(obj.data)
             bm.free()
@@ -871,17 +916,19 @@ def main() -> int:
                 col.objects.link(src_obj)
 
                 # 1. Clean uniform manifold quad-dominant Voxel Remesh (~1.1% of max bbox dim)
-                max_dim = max(obj.dimensions.x, obj.dimensions.y, obj.dimensions.z, 0.05)
+                # Bound memory while using a finer sampling for thin objects.
+                extent = max(obj.dimensions)
+                thin_extent = min(obj.dimensions)
                 remesh = obj.modifiers.new(name="FORMA_QuadRemesh", type="REMESH")
                 remesh.mode = "VOXEL"
-                remesh.voxel_size = max(0.0014, min(0.004, max_dim * 0.011))
+                remesh.voxel_size = max(extent / 240.0, min(extent / 120.0, thin_extent / 12.0))
                 remesh.use_smooth_shade = True
                 bpy.ops.object.modifier_apply(modifier=remesh.name)
 
                 # 2. Volume-preserving Corrective Smooth (removes voxel stair-stepping without shrinking rims)
                 csmooth = obj.modifiers.new(name="FORMA_CorrectiveSmooth", type="CORRECTIVE_SMOOTH")
-                csmooth.factor = 0.65
-                csmooth.iterations = 10
+                csmooth.factor = 0.25
+                csmooth.iterations = 3
                 csmooth.smooth_type = "LENGTH_WEIGHTED"
                 bpy.ops.object.modifier_apply(modifier=csmooth.name)
 
@@ -962,8 +1009,8 @@ def main() -> int:
                 baked_img = None
                 if subsurf_level > 0:
                     smooth_mod = obj.modifiers.new(name="FORMA_Smooth", type="SMOOTH")
-                    smooth_mod.factor = 0.55
-                    smooth_mod.iterations = 6 + subsurf_level * 2
+                    smooth_mod.factor = 0.2
+                    smooth_mod.iterations = 2
 
                     subsurf = obj.modifiers.new(name="FORMA_Subsurf", type="SUBSURF")
                     subsurf.subdivision_type = "CATMULL_CLARK"
@@ -980,12 +1027,13 @@ def main() -> int:
             nt.nodes.clear()
             out_n = nt.nodes.new("ShaderNodeOutputMaterial")
             bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
-            bsdf.inputs["Roughness"].default_value = 0.22
-            bsdf.inputs["Metallic"].default_value = 0.0
+            mat = spec.get("material") or {}
+            bsdf.inputs["Roughness"].default_value = float(mat.get("roughness", 0.5))
+            bsdf.inputs["Metallic"].default_value = float(mat.get("metallic", 0.0))
             if "IOR" in bsdf.inputs:
-                bsdf.inputs["IOR"].default_value = 1.50
+                bsdf.inputs["IOR"].default_value = float(mat.get("ior", 1.45))
             if "Coat Weight" in bsdf.inputs:
-                bsdf.inputs["Coat Weight"].default_value = 0.35
+                bsdf.inputs["Coat Weight"].default_value = 0.0
                 bsdf.inputs["Coat Roughness"].default_value = 0.10
             if has_baked_tex and baked_img is not None:
                 tex_n = nt.nodes.new("ShaderNodeTexImage")
@@ -1000,6 +1048,7 @@ def main() -> int:
             nt.links.new(bsdf.outputs["BSDF"], out_n.inputs["Surface"])
             obj.data.materials.clear()
             obj.data.materials.append(hi_mat)
+            bake_results.append(has_baked_tex)
             clean_objs.append(obj)
 
         product_objs = clean_objs
@@ -1044,7 +1093,7 @@ def main() -> int:
     bpy.ops.wm.save_as_mainfile(filepath=str(blend_path))
     artifacts["blend"] = str(blend_path)
 
-    if action in ("build_and_render", "render"):
+    if action in ("build_and_render", "render", "import_glb_and_render", "import_hull_and_render"):
         render_path = out_dir / "beauty.png"
         bpy.context.scene.render.filepath = str(render_path)
         bpy.ops.render.render(write_still=True)
@@ -1060,6 +1109,8 @@ def main() -> int:
         "uv_slots": uv_slots,
         "geometry_metrics": metrics,
         "artifacts": artifacts,
+        "uv_unwrapped": metrics["uv_present"],
+        "cycles_baked": action == "import_glb_and_render" and bool(bake_results) and all(bake_results),
     }
     result_path = Path(spec.get("result_path", out_dir / "result.json")).resolve()
     result_path.write_text(json.dumps(result, indent=2), encoding="utf-8")

@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Stre
 from fastapi.staticfiles import StaticFiles
 
 from engines.ai.llama_adapter.adapter import canonical_plan_hash, propose_deterministic_assistant_reply
-from engines.vision.quality.qc import evaluate_reference_qa, split_multiview_sheet
+from engines.vision.quality.qc import split_multiview_sheet
 from forma.auth.security import LocalSessionManager, safe_resolve_within, validate_image_upload
 from forma.db.database import Database, utc_now
 from forma.schemas.models import (
@@ -427,12 +427,16 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
 
     @app.post("/api/v1/projects/{project_id}/reconstructions", status_code=202, dependencies=[Depends(guard_write)])
     def start_reconstruction(project_id: str, body: ReconstructionRequest) -> AsyncJobAccepted:
-        if body.mode in ("photogrammetry", "multi_view_ai"):
+        if body.mode == "orthographic_hull":
+            views = body.orthographic_views
+            if set(views) != {"front", "right", "top"} or len(set(views.values())) != 3:
+                raise _error(422, "INVALID_INPUT", "Choose three distinct orthographic front, right and top views.")
+        if body.mode in ("photogrammetry", "multi_view_ai", "auto", "hybrid"):
             raise _error(
                 503,
                 "ENGINE_UNAVAILABLE",
                 f"Reconstruction mode '{body.mode}' is unavailable on this device (P1/P2 gated).",
-                details={"mode": body.mode, "alternatives": ["parametric", "hybrid", "single_image_ai"]},
+                details={"mode": body.mode, "alternatives": ["parametric", "orthographic_hull", "single_image_ai"]},
             )
         if body.mode == "single_image_ai":
             from engines.reconstruction.generative.triposr_adapter import probe_triposr
@@ -517,8 +521,7 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
 
     @app.post("/api/v1/projects/{project_id}/open-references-in-blender", dependencies=[Depends(guard_write)])
     def open_references_in_blender(project_id: str) -> dict[str, Any]:
-        """Run TripoSR AI 3D + Blender Clean Quad Retopology/Subsurf and open the finished 3D .blend directly in Blender."""
-        from engines.reconstruction.generative.triposr_adapter import probe_triposr, run_triposr_image_to_mesh
+        """Open reference images for manual modeling; reconstruction uses the durable job API."""
 
         blender_bin, blender_ver = find_blender_binary()
         if not blender_bin:
@@ -540,131 +543,13 @@ def create_app(workspace_root: Path | None = None, require_csrf_in_dev: bool = T
         if not photo_rows and not artwork_rows:
             raise _error(422, "INVALID_INPUT", "Upload at least one photo or PNG image before opening in Blender.")
 
-        out_dir = safe_resolve_within(ws_root, f"projects/{project_id}/scenes/blender-ai3d-{uuid.uuid4().hex[:8]}")
+        out_dir = safe_resolve_within(ws_root, f"projects/{project_id}/scenes/blender-refs-{uuid.uuid4().hex[:8]}")
         out_dir.mkdir(parents=True, exist_ok=True)
         spec_path = out_dir / "spec.json"
         result_path = out_dir / "result.json"
         script_path = REPO_ROOT / "engines" / "blender" / "scripts" / "run_job.py"
 
-        tripo_ready = probe_triposr()["availability"] == "ready"
-        if tripo_ready and photo_rows:
-            # 1. Run offline TripoSR AI 3D on the latest uploaded photo
-            photo_fp = safe_resolve_within(ws_root, f"projects/{project_id}/{photo_rows[0]['relpath']}")
-            raw_glb = run_triposr_image_to_mesh(photo_fp, out_dir / "triposr")
-
-            # 2. Import into Blender headless: Clean Quad Remesh + Corrective Smooth + Color Transfer + Subsurf L2 + Studio PBR
-            spec_path.write_text(
-                json.dumps(
-                    {
-                        "action": "import_glb_and_render",
-                        "import_glb_path": str(raw_glb),
-                        "topology_mode": "clean_quad",
-                        "subsurf_level": 2,
-                        "dimensions_mm": {"height_mm": 180.0},
-                        "output_dir": str(out_dir),
-                        "result_path": str(result_path),
-                        "studio": {"preset": "studio_softbox", "camera_angle": "three_quarter", "resolution": [512, 512]},
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            proc = subprocess.run(
-                [
-                    blender_bin,
-                    "--background",
-                    "--factory-startup",
-                    "--disable-autoexec",
-                    "--python-exit-code",
-                    "1",
-                    "--python",
-                    str(script_path),
-                    "--",
-                    "--spec",
-                    str(spec_path),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-            blend_file = out_dir / "model.blend"
-            glb_file = out_dir / "preview.glb"
-            beauty_file = out_dir / "beauty.png"
-            if proc.returncode != 0 or not blend_file.is_file() or not glb_file.is_file():
-                raise _error(
-                    500,
-                    "ARTIFACT_INVALID",
-                    f"Failed to build Clean Quad .blend from TripoSR: {(proc.stderr or proc.stdout)[-400:]}",
-                )
-
-            # Register the built 3D model as an active project revision so Studio Render & PSD Mockup are immediately ready
-            rev_id = str(uuid.uuid4())
-            rev_prefix = f"models/rev-{rev_id[:8]}"
-            blend_asset_id = supervisor._register_asset(
-                project_id=project_id,
-                kind="blend",
-                relpath=f"{rev_prefix}/model.blend",
-                src_path=blend_file,
-                mime="application/octet-stream",
-                provenance={"engine": "ai.image_to_3d.triposr", "blender_version": blender_ver, "topology": "clean_quad"},
-            )
-            glb_asset_id = supervisor._register_asset(
-                project_id=project_id,
-                kind="glb",
-                relpath=f"{rev_prefix}/preview.glb",
-                src_path=glb_file,
-                mime="model/gltf-binary",
-                provenance={"engine": "ai.image_to_3d.triposr", "blender_version": blender_ver},
-            )
-            preview_asset_id: str | None = None
-            if beauty_file.is_file():
-                preview_asset_id = supervisor._register_asset(
-                    project_id=project_id,
-                    kind="render",
-                    relpath=f"{rev_prefix}/preview.png",
-                    src_path=beauty_file,
-                    mime="image/png",
-                    provenance={"engine": "ai.image_to_3d.triposr", "camera": "three_quarter"},
-                    width=512,
-                    height=512,
-                )
-
-            qa_report = evaluate_reference_qa(photo_fp, beauty_file) if beauty_file.is_file() else {"available": False}
-            qc_payload = {
-                "retopo_quad": True,
-                "uv_unwrapped": True,
-                "cycles_baked": True,
-                "subsurf_level": 2,
-                "reference_qa": qa_report,
-            }
-
-            now = utc_now()
-            spec_saved = {"schema_version": 1, "preset": "photo_fit", "topology_mode": "clean_quad", "subsurf_level": 2}
-            with db.transaction() as conn:
-                conn.execute(
-                    """INSERT INTO model_revisions
-                       (id, project_id, parent_id, engine_id, spec_json, blend_asset_id, glb_asset_id, qc_json, created_at)
-                       VALUES (?, ?, NULL, 'ai.image_to_3d.triposr', ?, ?, ?, ?, ?)""",
-                    (rev_id, project_id, json.dumps(spec_saved), blend_asset_id, glb_asset_id, json.dumps(qc_payload), now),
-                )
-                conn.execute(
-                    "UPDATE projects SET active_model_revision_id=?, updated_at=? WHERE id=?",
-                    (rev_id, now, project_id),
-                )
-
-            _launch_blender_gui(blender_bin, blend_file)
-            return {
-                "opened": True,
-                "blender_version": blender_ver,
-                "reference_count": len(photo_rows),
-                "revision_id": rev_id,
-                "preview_asset_id": preview_asset_id,
-                "scene_relpath": str(blend_file.relative_to(ws_root)),
-                "note": "Built TripoSR AI 3D + Clean Quad Subsurf model and opened directly in Blender.",
-            }
-
-        # Fallback if TripoSR is not ready: open reference images in Blender
+        # Never bypass reconstruction settings or durable job tracking.
         ref_images = [
             {"path": str(safe_resolve_within(ws_root, f"projects/{project_id}/{r['relpath']}")), "role": "front"}
             for r in photo_rows

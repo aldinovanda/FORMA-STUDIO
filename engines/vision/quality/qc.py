@@ -134,14 +134,8 @@ def analyze_photo(image_path: Path, mask_output_path: Path | None = None) -> dic
     else:
         aspect = height / max(width, 1)
 
-    if aspect >= 2.2:
-        category_hint = "bottle"
-    elif aspect >= 1.4:
-        category_hint = "can"
-    elif aspect >= 0.85:
-        category_hint = "box"
-    else:
-        category_hint = "jar"
+    # Aspect ratio describes a silhouette, not a semantic object class.
+    category_hint = "unknown"
 
     mask_sha256: str | None = None
     if mask_output_path is not None:
@@ -264,9 +258,13 @@ def split_multiview_sheet(image_path: Path, out_dir: Path) -> list[dict[str, Any
         scale = min(1.0, 640.0 / max(orig_w, orig_h))
         small = img.resize((max(1, int(orig_w * scale)), max(1, int(orig_h * scale))), Image.Resampling.BILINEAR)
 
-    cutout = remove_background_ai(small).convert("RGBA")
-    alpha = np.asarray(cutout.split()[-1], dtype=np.uint8)
-    fg = binary_opening(alpha > 96, iterations=2)
+    # Preserve multiple foreground components in a contact sheet. The ordinary
+    # single-object fallback intentionally retains only the largest component.
+    arr = np.asarray(small, dtype=np.float32)
+    border = np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]], axis=0)
+    bg = np.median(border, axis=0)
+    threshold = max(25.0, float(np.percentile(np.linalg.norm(border - bg, axis=1), 95)) * 1.45)
+    fg = binary_opening(np.linalg.norm(arr - bg, axis=2) > threshold, iterations=2)
 
     labeled, num = label(fg)
     if num < 2:
@@ -291,7 +289,8 @@ def split_multiview_sheet(image_path: Path, out_dir: Path) -> list[dict[str, Any
     components.sort(key=lambda c: (c[0] // max(1, fg.shape[0] // 3), c[1]))
     components = components[:8]
 
-    default_roles = ["front", "right", "back", "left", "top", "detail", "unknown", "unknown"]
+    # Reading order cannot establish camera pose. Require explicit view confirmation.
+    default_roles = ["unknown"] * 8
     out_dir.mkdir(parents=True, exist_ok=True)
     inv = 1.0 / max(scale, 1e-6)
     pad = int(max(orig_w, orig_h) * 0.03)

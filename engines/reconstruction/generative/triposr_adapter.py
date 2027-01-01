@@ -9,6 +9,7 @@ Offline weights:     FormaWorkspace/packs/triposr/{model.ckpt, config.yaml}
 from __future__ import annotations
 
 import subprocess
+import os
 from pathlib import Path
 from typing import Any
 
@@ -119,7 +120,12 @@ def run_triposr_image_to_mesh(image_path: Path, output_dir: Path) -> Path:
             "--model-save-format",
             "glb",
         ]
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=300)
+        env = {**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1"}
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=300, env=env)
+        except subprocess.TimeoutExpired:
+            last_err = f"{device} inference timed out"
+            continue
         glb = output_dir / "0" / "mesh.glb"
         if proc.returncode == 0 and glb.is_file():
             return glb

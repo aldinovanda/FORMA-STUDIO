@@ -7,7 +7,13 @@
     "ErrorEnvelope": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["code", "message", "retryable", "details", "job_id"],
+      "required": [
+        "code",
+        "message",
+        "retryable",
+        "details",
+        "job_id"
+      ],
       "properties": {
         "code": {
           "type": "string",
@@ -30,38 +36,113 @@
             "ARTIFACT_INVALID"
           ]
         },
-        "message": { "type": "string" },
-        "retryable": { "type": "boolean" },
-        "details": { "type": "object" },
-        "job_id": { "type": ["string", "null"] }
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "details": {
+          "type": "object"
+        },
+        "job_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
       }
     },
     "ParametricSpec": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["schema_version", "preset", "dimensions_mm"],
+      "required": [
+        "schema_version",
+        "preset",
+        "dimensions_mm"
+      ],
       "properties": {
-        "schema_version": { "type": "integer", "const": 1 },
-        "preset": { "type": "string", "enum": ["box", "can", "bottle", "jar", "tube", "custom"] },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "box",
+            "can",
+            "bottle",
+            "jar",
+            "tube",
+            "custom",
+            "photo_fit"
+          ]
+        },
         "dimensions_mm": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "height_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "width_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "depth_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "diameter_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "top_diameter_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "bottom_diameter_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 },
-            "bevel_mm": { "type": "number", "minimum": 0, "maximum": 50 },
-            "cap_height_ratio": { "type": "number", "minimum": 0.0, "maximum": 0.35 }
+            "height_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "width_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "depth_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "top_diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "bottom_diameter_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            },
+            "bevel_mm": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 50
+            },
+            "cap_height_ratio": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 0.35
+            }
           }
         },
-        "custom_shape": { "type": "string", "enum": ["lathe", "box"], "default": "lathe" },
-        "include_cap": { "type": "boolean", "default": true },
+        "custom_shape": {
+          "type": "string",
+          "enum": [
+            "lathe",
+            "box"
+          ],
+          "default": "lathe"
+        },
+        "include_cap": {
+          "type": "boolean",
+          "default": true
+        },
         "scale_source": {
           "type": "string",
-          "enum": ["user_measurement", "estimated", "relative"],
+          "enum": [
+            "user_measurement",
+            "estimated",
+            "relative"
+          ],
           "default": "estimated"
         },
         "material": {
@@ -70,29 +151,78 @@
           "properties": {
             "base_color_srgb": {
               "type": "array",
-              "items": { "type": "number", "minimum": 0, "maximum": 1 },
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
               "minItems": 3,
               "maxItems": 4
             },
             "cap_color_srgb": {
               "type": "array",
-              "items": { "type": "number", "minimum": 0, "maximum": 1 },
+              "items": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
               "minItems": 3,
               "maxItems": 4
             },
-            "roughness": { "type": "number", "minimum": 0, "maximum": 1 },
-            "metallic": { "type": "number", "minimum": 0, "maximum": 1 },
-            "transmission": { "type": "number", "minimum": 0, "maximum": 1 },
-            "ior": { "type": "number", "minimum": 1.0, "maximum": 2.5 }
+            "roughness": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "metallic": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "transmission": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "ior": {
+              "type": "number",
+              "minimum": 1,
+              "maximum": 2.5
+            }
           }
         },
-        "artwork_asset_id": { "type": ["string", "null"] }
+        "artwork_asset_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depth_scale": {
+          "type": "number",
+          "minimum": 0.12,
+          "maximum": 1
+        },
+        "subsurf_level": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3
+        },
+        "topology_mode": {
+          "type": "string",
+          "enum": [
+            "clean_quad",
+            "raw_subsurf"
+          ]
+        }
       }
     },
     "ReconstructionRequest": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["mode", "idempotency_key"],
+      "required": [
+        "mode",
+        "idempotency_key"
+      ],
       "properties": {
         "mode": {
           "type": "string",
@@ -103,31 +233,103 @@
             "blender_mcp",
             "photogrammetry",
             "single_image_ai",
-            "multi_view_ai"
+            "multi_view_ai",
+            "orthographic_hull"
           ]
         },
-        "photo_asset_ids": { "type": "array", "items": { "type": "string" }, "maxItems": 12 },
+        "photo_asset_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 12
+        },
         "object_category": {
           "type": "string",
-          "enum": ["box", "can", "bottle", "jar", "tube", "unknown"]
+          "enum": [
+            "box",
+            "can",
+            "bottle",
+            "jar",
+            "tube",
+            "unknown",
+            "custom",
+            "photo_fit"
+          ]
         },
         "scale_anchor": {
-          "type": ["object", "null"],
+          "type": [
+            "object",
+            "null"
+          ],
           "additionalProperties": false,
-          "required": ["dimension", "value_mm"],
+          "required": [
+            "dimension",
+            "value_mm"
+          ],
           "properties": {
-            "dimension": { "type": "string", "enum": ["height", "width", "depth", "diameter"] },
-            "value_mm": { "type": "number", "exclusiveMinimum": 5, "maximum": 1000 }
+            "dimension": {
+              "type": "string",
+              "enum": [
+                "height",
+                "width",
+                "depth",
+                "diameter"
+              ]
+            },
+            "value_mm": {
+              "type": "number",
+              "exclusiveMinimum": 5,
+              "maximum": 1000
+            }
           }
         },
-        "parametric": { "$ref": "#/$defs/ParametricSpec" },
-        "quality": { "type": "string", "enum": ["fast", "balanced", "high"], "default": "balanced" },
+        "parametric": {
+          "$ref": "#/$defs/ParametricSpec"
+        },
+        "quality": {
+          "type": "string",
+          "enum": [
+            "fast",
+            "balanced",
+            "high"
+          ],
+          "default": "balanced"
+        },
         "outputs": {
           "type": "array",
-          "items": { "type": "string", "enum": ["blend", "glb"] },
-          "default": ["blend", "glb"]
+          "items": {
+            "type": "string",
+            "enum": [
+              "blend",
+              "glb"
+            ]
+          },
+          "default": [
+            "blend",
+            "glb"
+          ]
         },
-        "idempotency_key": { "type": "string", "minLength": 1, "maxLength": 128 }
+        "idempotency_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "orthographic_views": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "front": {
+              "type": "string"
+            },
+            "right": {
+              "type": "string"
+            },
+            "top": {
+              "type": "string"
+            }
+          }
+        }
       }
     },
     "AnalysisResult": {
@@ -146,19 +348,62 @@
         "requires_user_input"
       ],
       "properties": {
-        "schema_version": { "type": "integer", "const": 1 },
-        "category": { "type": "string", "enum": ["box", "can", "bottle", "jar", "tube", "unknown"] },
-        "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
-        "views": { "type": "array", "items": { "type": "object" } },
-        "dimensions": { "type": "object" },
-        "material_hint": { "type": "string" },
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "box",
+            "can",
+            "bottle",
+            "jar",
+            "tube",
+            "unknown"
+          ]
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "views": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "dimensions": {
+          "type": "object"
+        },
+        "material_hint": {
+          "type": "string"
+        },
         "recommended_mode": {
           "type": "string",
-          "enum": ["parametric", "hybrid", "blender_mcp", "photogrammetry"]
+          "enum": [
+            "parametric",
+            "hybrid",
+            "blender_mcp",
+            "photogrammetry"
+          ]
         },
-        "uncertainties": { "type": "array", "items": { "type": "string" } },
-        "missing_views": { "type": "array", "items": { "type": "string" } },
-        "requires_user_input": { "type": "boolean" }
+        "uncertainties": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "missing_views": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "requires_user_input": {
+          "type": "boolean"
+        }
       }
     }
   }
